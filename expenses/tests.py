@@ -312,7 +312,7 @@ class ExpenseTrackerTests(TestCase):
         content_stream.set_data('\n'.join(stream_ops).encode('latin-1'))
         page[NameObject('/Contents')] = writer._add_object(content_stream)
         if password:
-            writer.encrypt(password)
+            writer.encrypt(password, algorithm='AES-256')
         buf = io.BytesIO()
         writer.write(buf)
         return buf.getvalue()
@@ -337,9 +337,9 @@ class ExpenseTrackerTests(TestCase):
         card_id = card_json['id']
 
         pdf_bytes = self._build_encrypted_statement_pdf([
-            '20/11/2026 Swiggy Order 450.00',
+            '20/11/2026 Swiggy Order 1,450.00',
             '05/12/2026 Uber Ride 250.00',
-            '06/12/2026 PAYMENT RECEIVED 700.00 CR',
+            '06/12/2026 PAYMENT RECEIVED 1,700.00 CR',
         ], password='secret123')
 
         # Without card (no password) -> fails with needs_password
@@ -386,7 +386,7 @@ class ExpenseTrackerTests(TestCase):
             reverse('expenses:api_expenses'),
             {'month': '2026-12', 'basis': 'cycle', 'credit_card': card_id},
         )
-        self.assertAlmostEqual(cycle_resp.json()['summary']['total_spent'], 700.0)
+        self.assertAlmostEqual(cycle_resp.json()['summary']['total_spent'], 1700.0)
 
         # Clear saved password
         clr = self.client.put(
@@ -403,3 +403,33 @@ class ExpenseTrackerTests(TestCase):
         )
         self.assertEqual(clr.status_code, 200)
         self.assertFalse(clr.json()['credit_card']['has_statement_password'])
+
+    def test_hdfc_statement_layouts_parsing(self):
+        from .pdf_parser import parse_statement_transactions
+        from .services import serialize_category
+
+        categories = [serialize_category(c) for c in Category.objects.all()]
+        sample_text = '\n'.join([
+            '20/11/2026|14:25 SWIGGY BANGALORE C 1,450.00 l',
+            '21/11/2026 09:10:00 UBER INDIA + 250.00 12',
+            '22/11/2026',
+            'AMAZON PAY INDIA',
+            '999.00',
+            '23/11/2026 null NETBANKING TRANSFER - 2,699.00 Cr',
+        ])
+        txs = parse_statement_transactions(sample_text, '', categories, self.food.id)
+        self.assertEqual(len(txs), 4)
+        self.assertEqual(txs[0]['title'], 'SWIGGY BANGALORE')
+        self.assertAlmostEqual(txs[0]['amount'], 1450.0)
+        self.assertTrue(txs[0]['selected'])
+
+        self.assertEqual(txs[1]['title'], 'UBER INDIA')
+        self.assertAlmostEqual(txs[1]['amount'], 250.0)
+        self.assertTrue(txs[1]['selected'])
+
+        self.assertEqual(txs[2]['title'], 'AMAZON PAY INDIA')
+        self.assertAlmostEqual(txs[2]['amount'], 999.0)
+        self.assertTrue(txs[2]['selected'])
+
+        self.assertTrue(txs[3]['is_credit'])
+        self.assertFalse(txs[3]['selected'])

@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.utils import timezone
 from pypdf import PdfReader
+from pypdf.errors import DependencyError
 
 
 class PdfPasswordError(Exception):
@@ -32,12 +33,16 @@ SUMMARY_SKIP_KEYWORDS = (
     'cash limit',
     'statement date',
     'payment due date',
-    'reward points',
-    'page ',
+    'points summary',
+    'reward points summary',
 )
 
 CREDIT_KEYWORDS = (
     'payment received',
+    'netbanking transfer',
+    'bbps payment',
+    'upi payment',
+    'neft payment',
     'autopay',
     'auto pay',
     'thank you',
@@ -52,27 +57,32 @@ CATEGORY_KEYWORDS = {
         'restaurant', 'cafe', 'coffee', 'starbucks', 'mcdonald', 'kfc',
         'domino', 'pizza', 'bakery', 'grocery', 'groceries', 'supermarket',
         'blinkit', 'zepto', 'instamart', 'bigbasket', 'whole foods', 'trader joe',
+        'eatclub', 'faasos', 'chai',
     ),
     'Transport': (
         'uber', 'ola', 'lyft', 'rapido', 'metro', 'transit', 'fuel', 'petrol',
         'diesel', 'shell', 'chevron', 'bpcl', 'hpcl', 'indianoil', 'airline',
         'indigo', 'air india', 'delta', 'united', 'irctc', 'rail', 'parking', 'toll',
+        'fastag', 'makemytrip', 'goibibo', 'redbus',
     ),
     'Shopping': (
         'amazon', 'flipkart', 'myntra', 'ajio', 'walmart', 'target', 'best buy',
-        'ikea', 'zara', 'uniqlo', 'apple store', 'nykaa', 'sephora',
+        'ikea', 'zara', 'uniqlo', 'apple store', 'nykaa', 'sephora', 'meesho',
+        'reliance retail', 'dmart', 'croma',
     ),
     'Utilities': (
         'electricity', 'power', 'water', 'gas', 'airtel', 'jio', 'vi ', 'verizon',
         'at&t', 't-mobile', 'comcast', 'broadband', 'internet', 'wifi', 'recharge',
+        'bescom', 'tatapower', 'adani', 'act fibernet',
     ),
     'Subscriptions': (
         'netflix', 'spotify', 'prime video', 'youtube', 'icloud', 'google one',
         'dropbox', 'openai', 'chatgpt', 'adobe', 'microsoft 365', 'hotstar', 'hulu',
+        'apple.com/bill', 'google play',
     ),
     'Health': (
         'pharmacy', 'apollo', 'pharmeasy', '1mg', 'cvs', 'walgreens', 'hospital',
-        'clinic', 'medical', 'dental', 'diagnostic', 'lab', 'doctor',
+        'clinic', 'medical', 'dental', 'diagnostic', 'lab', 'doctor', 'medplus',
     ),
     'Entertainment': (
         'movie', 'cinema', 'pvr', 'inox', 'bookmyshow', 'amc', 'ticketmaster',
@@ -81,32 +91,42 @@ CATEGORY_KEYWORDS = {
 }
 
 DATE_PATTERNS = [
-    # YYYY-MM-DD
-    re.compile(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b\s*(.+)$'),
+    # YYYY-MM-DD (optional rest)
+    re.compile(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\b|(?=\|))(.*)$'),
     # DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY (or MM/DD/YYYY)
-    re.compile(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})\b\s*(.+)$'),
+    re.compile(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})(?:\b|(?=\|))(.*)$'),
     # DD MMM YYYY or DD-MMM-YYYY
-    re.compile(r'^(\d{1,2})[\s\-]([A-Za-z]{3,4})[\s\-,]*(\d{2,4})\b\s*(.+)$'),
+    re.compile(r'^(\d{1,2})[\s\-]([A-Za-z]{3,4})[\s\-,]*(\d{2,4})(?:\b|(?=\|))(.*)$'),
     # MMM DD, YYYY
-    re.compile(r'^([A-Za-z]{3,4})\s+(\d{1,2}),?\s+(\d{2,4})\b\s*(.+)$'),
+    re.compile(r'^([A-Za-z]{3,4})\s+(\d{1,2}),?\s+(\d{2,4})(?:\b|(?=\|))(.*)$'),
     # DD MMM (no year)
-    re.compile(r'^(\d{1,2})[\s\-]([A-Za-z]{3,4})\b\s+(.+)$'),
+    re.compile(r'^(\d{1,2})[\s\-]([A-Za-z]{3,4})\b\s*(.*)$'),
     # MMM DD (no year)
-    re.compile(r'^([A-Za-z]{3,4})\s+(\d{1,2})\b\s+(.+)$'),
+    re.compile(r'^([A-Za-z]{3,4})\s+(\d{1,2})\b\s*(.*)$'),
 ]
 
-AMOUNT_END_RE = re.compile(
+# Match decimal monetary amount near the end, allowing optional trailing Cr/Dr,
+# HDFC glyph artifacts ('l', 'C'), or trailing integer reward points column.
+AMOUNT_EXTRACT_RE = re.compile(
     r'^(?P<desc>.+?)\s+'
-    r'(?P<sign>[+-])?\s*'
+    r'(?:(?P<sign>[+-])\s*)?'
     r'(?:(?:INR|USD|EUR|GBP|CAD|AUD|RS\.?)\s*)?'
-    r'(?:[₹$€£¥]\s*)?'
-    r'(?P<amount>\d{1,3}(?:,\d{3})*(?:\.\d{2})|\d+(?:\.\d{2}))'
-    r'(?:\s*(?P<crdr>CR|DR|Cr|Dr))?\s*$'
+    r'(?:[₹$€£¥C]\s*)?'
+    r'(?P<amount>\d[\d,]*\.\d{2})'
+    r'(?:\s*(?:\((?P<crdr_paren>CR|DR|Cr|Dr)\)|(?P<crdr>CR\.?|DR\.?|Cr\.?|Dr\.?)|[lC]))?'
+    r'(?:\s+[+-]?\d{1,6}(?:\s*(?:pts?|points?))?)?'
+    r'(?:\s*\|\s*[+-]?\d{1,6})?'
+    r'\s*$'
+)
+
+TIMESTAMP_PREFIX_RE = re.compile(
+    r'^[\|\s]*(?:\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?|null)[\|\s]*',
+    re.IGNORECASE,
 )
 
 
 def extract_pdf_text(file_obj, password=''):
-    """Read and optionally decrypt a PDF file, returning (text, page_count)."""
+    """Read and optionally decrypt a PDF file, returning (default_text, layout_text, page_count)."""
     try:
         reader = PdfReader(file_obj)
     except Exception as exc:
@@ -117,26 +137,45 @@ def extract_pdf_text(file_obj, password=''):
             raise PdfPasswordError(
                 'This PDF is password-protected. Enter the statement password or save it on the Credit Cards tab.'
             )
-        try:
-            result = reader.decrypt(password)
-        except Exception as exc:
-            raise PdfPasswordError('Failed to decrypt the PDF with the provided password.') from exc
-        if not result:
+        candidates = [password]
+        stripped = password.strip()
+        if stripped and stripped != password:
+            candidates.append(stripped)
+
+        decrypted = False
+        for candidate in candidates:
+            try:
+                result = reader.decrypt(candidate)
+            except DependencyError as exc:
+                raise PdfParseError(f'PDF decryption dependency missing: {exc}') from exc
+            except Exception as exc:
+                raise PdfPasswordError(f'Failed to decrypt the PDF: {exc}') from exc
+            if result:
+                decrypted = True
+                break
+
+        if not decrypted:
             raise PdfPasswordError('Incorrect PDF statement password.')
 
-    pages_text = []
+    default_pages = []
+    layout_pages = []
     for page in reader.pages:
         try:
-            pages_text.append(page.extract_text() or '')
+            default_pages.append(page.extract_text() or '')
         except Exception:
-            pages_text.append('')
+            default_pages.append('')
+        try:
+            layout_pages.append(page.extract_text(extraction_mode='layout') or '')
+        except Exception:
+            layout_pages.append('')
 
-    full_text = '\n'.join(pages_text).strip()
-    if not full_text:
+    default_text = '\n'.join(default_pages).strip()
+    layout_text = '\n'.join(layout_pages).strip()
+    if not default_text and not layout_text:
         raise PdfParseError(
             'No readable text could be extracted from this PDF (it may be a scanned image).'
         )
-    return full_text, len(reader.pages)
+    return default_text, layout_text, len(reader.pages)
 
 
 def _normalize_year(y_int):
@@ -146,43 +185,44 @@ def _normalize_year(y_int):
 
 
 def _parse_date_and_rest(line, default_year):
+    cleaned = re.sub(r'^[\|\s•·]+', '', line)
     for idx, pattern in enumerate(DATE_PATTERNS):
-        m = pattern.match(line)
+        m = pattern.match(cleaned)
         if not m:
             continue
         try:
             if idx == 0:
                 y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
-                return datetime.date(y, mo, d), m.group(4)
+                return datetime.date(y, mo, d), m.group(4).strip()
             if idx == 1:
                 a, b, y = int(m.group(1)), int(m.group(2)), _normalize_year(int(m.group(3)))
                 if a <= 12 and b > 12:
                     mo, d = a, b
                 else:
                     d, mo = a, b
-                return datetime.date(y, mo, d), m.group(4)
+                return datetime.date(y, mo, d), m.group(4).strip()
             if idx == 2:
                 d = int(m.group(1))
                 mo = MONTH_MAP.get(m.group(2).lower())
                 y = _normalize_year(int(m.group(3)))
                 if mo:
-                    return datetime.date(y, mo, d), m.group(4)
+                    return datetime.date(y, mo, d), m.group(4).strip()
             if idx == 3:
                 mo = MONTH_MAP.get(m.group(1).lower())
                 d = int(m.group(2))
                 y = _normalize_year(int(m.group(3)))
                 if mo:
-                    return datetime.date(y, mo, d), m.group(4)
+                    return datetime.date(y, mo, d), m.group(4).strip()
             if idx == 4:
                 d = int(m.group(1))
                 mo = MONTH_MAP.get(m.group(2).lower())
                 if mo:
-                    return datetime.date(default_year, mo, d), m.group(3)
+                    return datetime.date(default_year, mo, d), m.group(3).strip()
             if idx == 5:
                 mo = MONTH_MAP.get(m.group(1).lower())
                 d = int(m.group(2))
                 if mo:
-                    return datetime.date(default_year, mo, d), m.group(3)
+                    return datetime.date(default_year, mo, d), m.group(3).strip()
         except ValueError:
             continue
     return None, None
@@ -197,29 +237,62 @@ def _guess_category_id(title, categories, default_category_id):
     return default_category_id
 
 
-def parse_statement_transactions(text, categories, default_category_id):
-    """Extract candidate expense entries from credit card statement text."""
+def _clean_description(raw_desc):
+    desc = TIMESTAMP_PREFIX_RE.sub('', raw_desc)
+    desc = desc.replace('|', ' ')
+    desc = re.sub(r'\s+', ' ', desc).strip(' -–—|')
+    # Strip trailing rupee-glyph / currency / sign artifacts before amount
+    desc = re.sub(r'\s+(?:INR|USD|EUR|GBP|RS\.?|C|\+|\-)$', '', desc, flags=re.IGNORECASE).strip()
+    # Strip trailing integer reward points if they sat before the amount
+    desc = re.sub(r'\s+[+-]?\d{1,5}$', '', desc).strip()
+    return desc
+
+
+def _parse_single_text(text, categories, default_category_id):
     today = timezone.localdate()
-    lines = [re.sub(r'\s+', ' ', raw).strip() for raw in text.splitlines()]
-    lines = [ln for ln in lines if ln]
+    raw_lines = [re.sub(r'\s+', ' ', raw).strip() for raw in text.splitlines()]
+    raw_lines = [ln for ln in raw_lines if ln]
+
+    # Merge split multi-line rows (e.g. Date on line 1, Description on line 2, Amount on line 3)
+    merged_lines = []
+    i = 0
+    while i < len(raw_lines):
+        cur = raw_lines[i]
+        tx_date, rest = _parse_date_and_rest(cur, today.year)
+        if tx_date and not re.search(r'\d[\d,]*\.\d{2}', rest):
+            combined = cur
+            lookahead = 1
+            while lookahead <= 3 and (i + lookahead) < len(raw_lines):
+                nxt = raw_lines[i + lookahead]
+                nxt_date, _ = _parse_date_and_rest(nxt, today.year)
+                if nxt_date:
+                    break
+                combined = f'{combined} {nxt}'
+                lookahead += 1
+                if re.search(r'\d[\d,]*\.\d{2}', nxt):
+                    break
+            merged_lines.append(combined)
+            i += lookahead
+        else:
+            merged_lines.append(cur)
+            i += 1
 
     transactions = []
-    for line in lines:
+    for line in merged_lines:
         lower = line.lower()
-        if any(skip in lower for skip in SUMMARY_SKIP_KEYWORDS):
+        if any(skip in lower for skip in SUMMARY_SKIP_KEYWORDS) or re.search(r'\bpage\s+\d+\b', lower):
             continue
 
         tx_date, rest = _parse_date_and_rest(line, today.year)
         if not tx_date or not rest:
             continue
 
-        amt_match = AMOUNT_END_RE.match(rest)
+        rest = TIMESTAMP_PREFIX_RE.sub('', rest).strip()
+        amt_match = AMOUNT_EXTRACT_RE.match(rest)
         if not amt_match:
             continue
 
-        desc = amt_match.group('desc').strip(' -–—|')
-        # Strip trailing reference/card tokens if description has trailing currency marker
-        desc = re.sub(r'\s+(?:INR|USD|EUR|GBP|RS\.?)$', '', desc, flags=re.IGNORECASE).strip()
+        desc = _clean_description(amt_match.group('desc'))
         if not desc or len(desc) < 2:
             continue
 
@@ -230,9 +303,13 @@ def parse_statement_transactions(text, categories, default_category_id):
         if amount <= 0:
             continue
 
-        crdr = (amt_match.group('crdr') or '').upper()
+        crdr = (amt_match.group('crdr') or amt_match.group('crdr_paren') or '').upper().rstrip('.')
         sign = amt_match.group('sign') or ''
-        is_credit = crdr == 'CR' or sign == '-' or any(kw in desc.lower() for kw in CREDIT_KEYWORDS)
+        is_credit = (
+            crdr == 'CR'
+            or sign == '-'
+            or any(kw in desc.lower() for kw in CREDIT_KEYWORDS)
+        )
 
         cat_id = _guess_category_id(desc, categories, default_category_id)
         transactions.append({
@@ -245,3 +322,21 @@ def parse_statement_transactions(text, categories, default_category_id):
         })
 
     return transactions
+
+
+def parse_statement_transactions(default_text, layout_text, categories, default_category_id):
+    """Extract candidate expense entries, trying layout text first then default text."""
+    if layout_text:
+        txs = _parse_single_text(layout_text, categories, default_category_id)
+        if txs:
+            return txs
+    if default_text:
+        return _parse_single_text(default_text, categories, default_category_id)
+    return []
+
+
+def summarize_unmatched_sample(text, limit=5):
+    """Return a masked snippet of extracted lines to aid diagnosing unrecognized formats."""
+    lines = [re.sub(r'\s+', ' ', ln).strip() for ln in (text or '').splitlines() if ln.strip()]
+    masked = [re.sub(r'\d{6,}', '******', ln)[:90] for ln in lines[:limit]]
+    return masked

@@ -15,6 +15,7 @@ from .pdf_parser import (
     PdfPasswordError,
     extract_pdf_text,
     parse_statement_transactions,
+    summarize_unmatched_sample,
 )
 from .services import (
     CURRENCY_OPTIONS,
@@ -303,7 +304,7 @@ def api_import_pdf_statement(request):
     effective_password = override_password if override_password else (card.statement_password if card else '')
 
     try:
-        full_text, page_count = extract_pdf_text(pdf_file, password=effective_password)
+        default_text, layout_text, page_count = extract_pdf_text(pdf_file, password=effective_password)
     except PdfPasswordError as exc:
         return JsonResponse({'error': str(exc), 'needs_password': True}, status=400)
     except PdfParseError as exc:
@@ -317,10 +318,12 @@ def api_import_pdf_statement(request):
         other_cat = next((c for c in categories if c['name'].lower() == 'other'), None)
         fallback_cat_id = other_cat['id'] if other_cat else (categories[0]['id'] if categories else None)
 
-    transactions = parse_statement_transactions(full_text, categories, fallback_cat_id)
+    transactions = parse_statement_transactions(default_text, layout_text, categories, fallback_cat_id)
     if not transactions:
+        sample = summarize_unmatched_sample(layout_text or default_text)
+        hint = f' Sample lines: {" | ".join(sample)}' if sample else ''
         return JsonResponse(
-            {'error': 'PDF was decrypted and read, but no transaction lines (date + description + amount) matched.'},
+            {'error': f'PDF was decrypted and read, but no transaction lines matched.{hint}'},
             status=400,
         )
 
