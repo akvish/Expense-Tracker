@@ -1,0 +1,405 @@
+import io
+import json
+from decimal import Decimal
+
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.test import Client, TestCase
+from django.urls import reverse
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from .models import Category, CreditCard, Expense, TrackerSettings
+
+
+class ExpenseTrackerTests(TestCase):
+    def setUp(self):
+        self.client = Client()
+        self.food = Category.objects.get(name='Food & Dining')
+        self.transport = Category.objects.get(name='Transport')
+
+    def test_seeded_defaults_exist_without_budgets(self):
+        self.assertGreaterEqual(Category.objects.count(), 9)
+        settings_obj = TrackerSettings.get_solo()
+        self.assertEqual(settings_obj.currency_code, 'USD')
+        self.assertFalse(hasattr(settings_obj, 'overall_monthly_budget'))
+        self.assertFalse(hasattr(self.food, 'monthly_budget'))
+
+    def test_dashboard_renders(self):
+        resp = self.client.get(reverse('expenses:dashboard'))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'LedgerFlow')
+        self.assertContains(resp, 'Credit Cards')
+        self.assertNotContains(resp, 'Monthly Budget Remaining')
+
+    def test_expense_crud_and_filtering(self):
+        create_resp = self.client.post(
+            reverse('expenses:api_expenses'),
+            data=json.dumps({
+                'title': 'Weekly Groceries',
+                'amount': '84.50',
+                'category_id': self.food.id,
+                'date': '2026-12-05',
+                'payment_method': 'card',
+                'notes': 'Fresh market',
+                'is_recurring': False,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(create_resp.status_code, 201)
+        exp_id = create_resp.json()['expense']['id']
+
+        self.client.post(
+            reverse('expenses:api_expenses'),
+            data=json.dumps({
+                'title': 'Metro Pass',
+                'amount': '45.00',
+                'category_id': self.transport.id,
+                'date': '2026-12-06',
+                'payment_method': 'upi',
+                'is_recurring': True,
+            }),
+            content_type='application/json',
+        )
+
+        # Previous month expense
+        self.client.post(
+            reverse('expenses:api_expenses'),
+            data=json.dumps({
+                'title': 'November Dinner',
+                'amount': '100.00',
+                'category_id': self.food.id,
+                'date': '2026-11-15',
+                'payment_method': 'cash',
+            }),
+            content_type='application/json',
+        )
+
+        list_resp = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12'},
+        )
+        self.assertEqual(list_resp.status_code, 200)
+        payload = list_resp.json()
+        self.assertEqual(len(payload['expenses']), 2)
+        self.assertAlmostEqual(payload['summary']['total_spent'], 129.50)
+        self.assertAlmostEqual(payload['summary']['prev_month_total'], 100.00)
+        self.assertAlmostEqual(payload['summary']['month_change_pct'], 29.5)
+
+        # Search + recurring filter
+        filtered = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'q': 'market'},
+        )
+        self.assertEqual(len(filtered.json()['expenses']), 1)
+
+        rec_filtered = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'recurring': 'true'},
+        )
+        self.assertEqual(len(rec_filtered.json()['expenses']), 1)
+        self.assertEqual(rec_filtered.json()['expenses'][0]['title'], 'Metro Pass')
+
+        # All-time aggregation
+        all_resp = self.client.get(reverse('expenses:api_expenses'), {'month': 'all'})
+        self.assertEqual(all_resp.status_code, 200)
+        self.assertAlmostEqual(all_resp.json()['summary']['total_spent'], 229.50)
+
+        # Update & Delete expense
+        upd_resp = self.client.put(
+            reverse('expenses:api_expense_detail', args=[exp_id]),
+            data=json.dumps({
+                'title': 'Weekly Groceries Updated',
+                'amount': '90.00',
+                'category_id': self.food.id,
+                'date': '2026-12-05',
+                'payment_method': 'cash',
+                'notes': 'Updated note',
+                'is_recurring': True,
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(upd_resp.status_code, 200)
+        self.assertEqual(upd_resp.json()['expense']['title'], 'Weekly Groceries Updated')
+
+        del_resp = self.client.delete(reverse('expenses:api_expense_detail', args=[exp_id]))
+        self.assertEqual(del_resp.status_code, 200)
+        self.assertFalse(Expense.objects.filter(pk=exp_id).exists())
+
+    def test_credit_card_billing_cycle_calculation(self):
+        card_resp = self.client.post(
+            reverse('expenses:api_credit_cards') + '?month=2026-12',
+            data=json.dumps({
+                'name': 'HDFC Millennia',
+                'last_four': '4242',
+                'billing_cycle_start_day': 15,
+                'payment_due_day': 5,
+                'color': '#0ea5e9',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(card_resp.status_code, 201)
+        card_data = card_resp.json()['credit_card']
+        card_id = card_data['id']
+        self.assertEqual(card_data['cycle_start'], '2026-11-15')
+        self.assertEqual(card_data['cycle_end'], '2026-12-14')
+        self.assertEqual(card_data['payment_due_date'], '2027-01-05')
+
+        # Within Dec cycle (Nov 15 - Dec 14)
+        Expense.objects.create(
+            title='Flight Ticket',
+            amount=Decimal('200.00'),
+            category=self.transport,
+            credit_card_id=card_id,
+            date='2026-11-20',
+            payment_method='card',
+        )
+        Expense.objects.create(
+            title='Dinner',
+            amount=Decimal('50.00'),
+            category=self.food,
+            credit_card_id=card_id,
+            date='2026-12-05',
+            payment_method='card',
+        )
+        # Next cycle (Dec 15 - Jan 14)
+        Expense.objects.create(
+            title='Late Dec Shopping',
+            amount=Decimal('100.00'),
+            category=self.food,
+            credit_card_id=card_id,
+            date='2026-12-16',
+            payment_method='card',
+        )
+        # Non-card cash expense in Dec
+        Expense.objects.create(
+            title='Cash Tea',
+            amount=Decimal('10.00'),
+            category=self.food,
+            date='2026-12-07',
+            payment_method='cash',
+        )
+
+        # Billing cycle mode for 2026-12: 200 + 50 + 10 = 260
+        cycle_resp = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'basis': 'cycle'},
+        )
+        self.assertEqual(cycle_resp.status_code, 200)
+        summary = cycle_resp.json()['summary']
+        self.assertAlmostEqual(summary['total_spent'], 260.0)
+        self.assertAlmostEqual(summary['card_cycle_total'], 250.0)
+
+        # Card-filtered cycle mode for 2026-12: 200 + 50 = 250
+        card_only = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'basis': 'cycle', 'credit_card': card_id},
+        )
+        self.assertAlmostEqual(card_only.json()['summary']['total_spent'], 250.0)
+        self.assertEqual(card_only.json()['summary']['active_cycle_info']['card_name'], 'HDFC Millennia')
+
+        # Calendar mode for 2026-12: 50 + 100 + 10 = 160
+        cal_resp = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'basis': 'calendar'},
+        )
+        self.assertAlmostEqual(cal_resp.json()['summary']['total_spent'], 160.0)
+
+        # Update & delete card (expense remains)
+        upd = self.client.put(
+            reverse('expenses:api_credit_card_detail', args=[card_id]),
+            data=json.dumps({
+                'name': 'HDFC Regalia',
+                'last_four': '9999',
+                'billing_cycle_start_day': 10,
+                'payment_due_day': 25,
+                'color': '#4f46e5',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()['credit_card']['payment_due_date'], '2026-12-25')
+
+        del_card = self.client.delete(reverse('expenses:api_credit_card_detail', args=[card_id]))
+        self.assertEqual(del_card.status_code, 200)
+        self.assertFalse(CreditCard.objects.filter(pk=card_id).exists())
+        self.assertEqual(Expense.objects.count(), 4)
+
+    def test_expense_validation_errors(self):
+        resp = self.client.post(
+            reverse('expenses:api_expenses'),
+            data=json.dumps({'title': '', 'amount': '-5', 'category_id': 99999}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 400)
+        errors = resp.json()['errors']
+        self.assertIn('title', errors)
+        self.assertIn('amount', errors)
+        self.assertIn('category_id', errors)
+
+    def test_category_crud_and_protect(self):
+        resp = self.client.post(
+            reverse('expenses:api_categories'),
+            data=json.dumps({'name': 'Pets', 'color': '#22c55e'}),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 201)
+        cat_id = resp.json()['category']['id']
+
+        Expense.objects.create(
+            title='Pet food',
+            amount=Decimal('35.00'),
+            category_id=cat_id,
+            date='2026-12-04',
+        )
+
+        del_blocked = self.client.delete(reverse('expenses:api_category_detail', args=[cat_id]))
+        self.assertEqual(del_blocked.status_code, 409)
+
+        upd = self.client.put(
+            reverse('expenses:api_category_detail', args=[cat_id]),
+            data=json.dumps({'name': 'Pet Care', 'color': '#16a34a'}),
+            content_type='application/json',
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(upd.json()['category']['name'], 'Pet Care')
+
+    def test_settings_update_and_csv_export(self):
+        resp = self.client.put(
+            reverse('expenses:api_settings'),
+            data=json.dumps({
+                'currency_code': 'INR',
+                'currency_symbol': '₹',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['settings']['currency_code'], 'INR')
+
+        Expense.objects.create(
+            title='Train Ticket',
+            amount=Decimal('450.00'),
+            category=self.transport,
+            date='2026-12-07',
+            notes='Express',
+        )
+        csv_resp = self.client.get(reverse('expenses:export_csv'), {'month': '2026-12'})
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn('text/csv', csv_resp['Content-Type'])
+        content = csv_resp.content.decode('utf-8')
+        self.assertIn('Train Ticket', content)
+        self.assertIn('450.00', content)
+
+    def _build_encrypted_statement_pdf(self, lines, password):
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        font = DictionaryObject({
+            NameObject('/Type'): NameObject('/Font'),
+            NameObject('/Subtype'): NameObject('/Type1'),
+            NameObject('/BaseFont'): NameObject('/Helvetica'),
+        })
+        font_ref = writer._add_object(font)
+        page[NameObject('/Resources')] = DictionaryObject({
+            NameObject('/Font'): DictionaryObject({NameObject('/F1'): font_ref}),
+        })
+        stream_ops = ['BT', '/F1 11 Tf', '50 740 Td']
+        for idx, line in enumerate(lines):
+            safe = line.replace('\\', '\\\\').replace('(', '\\(').replace(')', '\\)')
+            if idx > 0:
+                stream_ops.append('0 -18 Td')
+            stream_ops.append(f'({safe}) Tj')
+        stream_ops.append('ET')
+        content_stream = DecodedStreamObject()
+        content_stream.set_data('\n'.join(stream_ops).encode('latin-1'))
+        page[NameObject('/Contents')] = writer._add_object(content_stream)
+        if password:
+            writer.encrypt(password)
+        buf = io.BytesIO()
+        writer.write(buf)
+        return buf.getvalue()
+
+    def test_pdf_statement_import_with_card_password(self):
+        card_resp = self.client.post(
+            reverse('expenses:api_credit_cards'),
+            data=json.dumps({
+                'name': 'Protected Card',
+                'last_four': '8888',
+                'billing_cycle_start_day': 15,
+                'payment_due_day': 5,
+                'statement_password': 'secret123',
+                'color': '#4f46e5',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(card_resp.status_code, 201)
+        card_json = card_resp.json()['credit_card']
+        self.assertTrue(card_json['has_statement_password'])
+        self.assertNotIn('statement_password', card_json)
+        card_id = card_json['id']
+
+        pdf_bytes = self._build_encrypted_statement_pdf([
+            '20/11/2026 Swiggy Order 450.00',
+            '05/12/2026 Uber Ride 250.00',
+            '06/12/2026 PAYMENT RECEIVED 700.00 CR',
+        ], password='secret123')
+
+        # Without card (no password) -> fails with needs_password
+        no_pw = self.client.post(
+            reverse('expenses:api_import_pdf_statement'),
+            {'pdf_file': SimpleUploadedFile('stmt.pdf', pdf_bytes, content_type='application/pdf')},
+        )
+        self.assertEqual(no_pw.status_code, 400)
+        self.assertTrue(no_pw.json().get('needs_password'))
+
+        # With saved card password -> succeeds and auto-categorizes
+        parsed = self.client.post(
+            reverse('expenses:api_import_pdf_statement'),
+            {
+                'pdf_file': SimpleUploadedFile('stmt.pdf', pdf_bytes, content_type='application/pdf'),
+                'credit_card_id': str(card_id),
+            },
+        )
+        self.assertEqual(parsed.status_code, 200)
+        txs = parsed.json()['transactions']
+        self.assertEqual(len(txs), 3)
+        self.assertEqual(txs[0]['title'], 'Swiggy Order')
+        self.assertEqual(txs[0]['category_id'], self.food.id)
+        self.assertTrue(txs[0]['selected'])
+        self.assertEqual(txs[1]['title'], 'Uber Ride')
+        self.assertEqual(txs[1]['category_id'], self.transport.id)
+        self.assertTrue(txs[1]['selected'])
+        self.assertTrue(txs[2]['is_credit'])
+        self.assertFalse(txs[2]['selected'])
+
+        # Confirm selected debits -> creates 2 expenses and updates 2026-12 cycle spend
+        confirm = self.client.post(
+            reverse('expenses:api_import_pdf_confirm'),
+            data=json.dumps({
+                'credit_card_id': card_id,
+                'items': [t for t in txs if t['selected']],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(confirm.status_code, 201)
+        self.assertEqual(confirm.json()['imported_count'], 2)
+
+        cycle_resp = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'basis': 'cycle', 'credit_card': card_id},
+        )
+        self.assertAlmostEqual(cycle_resp.json()['summary']['total_spent'], 700.0)
+
+        # Clear saved password
+        clr = self.client.put(
+            reverse('expenses:api_credit_card_detail', args=[card_id]),
+            data=json.dumps({
+                'name': 'Protected Card',
+                'last_four': '8888',
+                'billing_cycle_start_day': 15,
+                'payment_due_day': 5,
+                'clear_statement_password': True,
+                'color': '#4f46e5',
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(clr.status_code, 200)
+        self.assertFalse(clr.json()['credit_card']['has_statement_password'])

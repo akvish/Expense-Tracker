@@ -1,0 +1,422 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LedgerFlow — Local Expense Tracker</title>
+  <link rel="stylesheet" href="{% static 'css/app.css' %}?v=20261208pdf2">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">₹$</div>
+        <div>
+          <h1>LedgerFlow</h1>
+          <p class="brand-sub">Persistent expense &amp; billing cycle memory backed by Django &amp; PostgreSQL</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <input id="month-picker" class="input" type="month" value="{{ current_month }}" aria-label="Select statement month">
+        <button id="all-time-btn" class="btn" type="button">All Time</button>
+        <div class="dropdown">
+          <button id="export-menu-btn" class="btn" type="button" aria-haspopup="true" aria-expanded="false">Export ▾</button>
+          <div id="export-menu" class="dropdown-menu" role="menu">
+            <a id="export-csv-btn" class="dropdown-item" href="{% url 'expenses:export_csv' %}" role="menuitem">Export Filtered CSV</a>
+            <button id="open-pdf-import-btn" class="dropdown-item" type="button" role="menuitem">Upload Credit Card PDF Statement</button>
+          </div>
+        </div>
+        <button id="open-categories-btn" class="btn" type="button">Categories</button>
+        <button id="open-settings-btn" class="btn" type="button">Currency</button>
+        <button id="theme-toggle-btn" class="btn" type="button" title="Toggle dark/light theme">Theme</button>
+        <button id="open-add-modal-btn" class="btn btn-primary" type="button">+ Add Expense</button>
+      </div>
+    </header>
+
+    <!-- Tab Bar & Spend Basis Toggle -->
+    <nav class="tab-bar" aria-label="Workspace tabs">
+      <div class="segmented" role="tablist">
+        <button type="button" class="active" data-tab="expenses" role="tab" aria-selected="true">Expenses</button>
+        <button type="button" data-tab="cards" role="tab" aria-selected="false">Credit Cards</button>
+      </div>
+
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span style="font-size:12px; color:var(--text-muted); font-weight:600;">Monthly Spend Basis:</span>
+        <div class="segmented" role="group" aria-label="Monthly spend calculation basis">
+          <button type="button" class="active" data-basis="cycle">Billing Cycle</button>
+          <button type="button" data-basis="calendar">Calendar Month</button>
+        </div>
+      </div>
+    </nav>
+
+    <!-- TAB 1: EXPENSES -->
+    <div id="tab-expenses" class="tab-panel active" role="tabpanel">
+      <!-- KPI Summary -->
+      <section class="kpi-grid" aria-label="Spending summary">
+        <article class="card">
+          <div class="kpi-label">Monthly Spend</div>
+          <div id="kpi-total" class="kpi-value tabular-nums">$0.00</div>
+          <div id="kpi-change" class="kpi-meta"></div>
+        </article>
+
+        <article class="card">
+          <div class="kpi-label">Credit Card Cycles</div>
+          <div id="kpi-card-total" class="kpi-value tabular-nums">$0.00</div>
+          <div id="kpi-card-meta" class="kpi-meta"></div>
+        </article>
+
+        <article class="card">
+          <div class="kpi-label">Transactions</div>
+          <div id="kpi-count" class="kpi-value tabular-nums">0</div>
+          <div id="kpi-avg" class="kpi-meta">Avg $0.00 per entry</div>
+        </article>
+
+        <article class="card">
+          <div class="kpi-label">Top Category</div>
+          <div id="kpi-top-cat" class="kpi-value" style="font-size:20px; display:flex; align-items:center; gap:8px;">—</div>
+          <div id="kpi-top-cat-meta" class="kpi-meta"></div>
+        </article>
+      </section>
+
+      <!-- Charts & Breakdown -->
+      <section class="analytics-grid">
+        <article class="card">
+          <div class="card-header">
+            <h2 class="card-title">Spending Trend</h2>
+            <div class="segmented" role="tablist" aria-label="Trend timeframe">
+              <button type="button" class="active" data-trend="daily">Cycle / Daily</button>
+              <button type="button" data-trend="monthly">6 Months</button>
+            </div>
+          </div>
+          <div class="chart-box">
+            <div id="trend-tooltip" class="chart-tooltip"></div>
+            <div id="trend-chart"></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2 class="card-title">Category Breakdown</h2>
+            <span style="font-size:12px; color:var(--text-muted);">Click to filter</span>
+          </div>
+          <div class="donut-layout">
+            <div id="category-donut" style="display:flex; justify-content:center;"></div>
+            <div id="category-breakdown-list" class="category-list"></div>
+          </div>
+        </article>
+      </section>
+
+      <!-- Quick Add -->
+      <section class="card quick-add-card" aria-label="Quick add expense">
+        <form id="quick-add-form" class="quick-add-form">
+          <div class="field">
+            <label for="quick-title">Quick Add Expense</label>
+            <input id="quick-title" class="input" type="text" placeholder="e.g. Groceries, Coffee, Metro pass" required maxlength="150">
+          </div>
+          <div class="field">
+            <label for="quick-amount">Amount</label>
+            <input id="quick-amount" class="input" type="number" step="0.01" min="0.01" placeholder="0.00" required>
+          </div>
+          <div class="field">
+            <label for="quick-category">Category</label>
+            <select id="quick-category" class="select" required></select>
+          </div>
+          <div class="field">
+            <label for="quick-date">Date</label>
+            <input id="quick-date" class="input" type="date" required>
+          </div>
+          <div class="field">
+            <label for="quick-payment">Method</label>
+            <select id="quick-payment" class="select">
+              {% for pm in initial_state.payment_methods %}
+              <option value="{{ pm.value }}">{{ pm.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field">
+            <label for="quick-card">Credit Card (Optional)</label>
+            <select id="quick-card" class="select"></select>
+          </div>
+          <button class="btn btn-primary" type="submit">Save Entry</button>
+        </form>
+      </section>
+
+      <!-- Expense Ledger -->
+      <section class="card" aria-label="Expense history">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">Expense Ledger</h2>
+            <span id="cycle-window-note" style="font-size:12px; color:var(--text-muted);"></span>
+          </div>
+          <span id="ledger-count" class="pill pill-neutral">0 shown</span>
+        </div>
+
+        <div class="filters-bar">
+          <input id="filter-search" class="input search-input" type="search" placeholder="Search title or notes...">
+          <select id="filter-category" class="select" aria-label="Filter by category"></select>
+          <select id="filter-card" class="select" aria-label="Filter by credit card"></select>
+          <select id="filter-payment" class="select" aria-label="Filter by payment method">
+            <option value="">All Methods</option>
+            {% for pm in initial_state.payment_methods %}
+            <option value="{{ pm.value }}">{{ pm.label }}</option>
+            {% endfor %}
+          </select>
+          <select id="filter-recurring" class="select" aria-label="Filter recurring">
+            <option value="">All Types</option>
+            <option value="true">Recurring Only</option>
+            <option value="false">One-Time Only</option>
+          </select>
+          <button id="clear-filters-btn" class="btn btn-sm" type="button">Reset</button>
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Description</th>
+                <th>Category</th>
+                <th>Method / Card</th>
+                <th style="text-align:right;">Amount</th>
+                <th style="text-align:right;">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="expenses-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: CREDIT CARDS -->
+    <div id="tab-cards" class="tab-panel" role="tabpanel">
+      <section class="card quick-add-card" aria-label="Add or edit credit card">
+        <div class="card-header" style="margin-bottom:10px;">
+          <h2 id="cc-form-title" class="card-title">Add Credit Card Billing Cycle</h2>
+          <span style="font-size:12px; color:var(--text-muted);">Expenses linked to a card use its billing cycle to calculate monthly spend</span>
+        </div>
+        <form id="cc-form" class="cc-form">
+          <div class="field">
+            <label for="cc-name">Card Name</label>
+            <input id="cc-name" class="input" type="text" placeholder="e.g. HDFC Millennia, Chase Sapphire" required maxlength="80">
+          </div>
+          <div class="field">
+            <label for="cc-last4">Last 4 Digits</label>
+            <input id="cc-last4" class="input" type="text" placeholder="4242" maxlength="4" pattern="\d{4}">
+          </div>
+          <div class="field">
+            <label for="cc-cycle-day">Billing Cycle Start Day (1–31)</label>
+            <input id="cc-cycle-day" class="input" type="number" min="1" max="31" value="15" required>
+          </div>
+          <div class="field">
+            <label for="cc-due-day">Payment Due Day (1–31)</label>
+            <input id="cc-due-day" class="input" type="number" min="1" max="31" value="5" required>
+          </div>
+          <div class="field">
+            <label for="cc-password">Statement Password (Optional)</label>
+            <input id="cc-password" class="input" type="password" placeholder="PDF unlock password" autocomplete="new-password">
+          </div>
+          <div class="field">
+            <label for="cc-color">Color</label>
+            <input id="cc-color" class="input" type="color" value="#4f46e5" style="height:38px; padding:3px;">
+          </div>
+          <div style="display:flex; gap:6px;">
+            <button id="cc-cancel-btn" class="btn" type="button" style="display:none;">Cancel</button>
+            <button id="cc-submit-btn" class="btn btn-primary" type="submit">Add Card</button>
+          </div>
+        </form>
+        <div id="cc-clear-pw-row" style="display:none; margin-top:8px;">
+          <label class="checkbox-row" style="font-size:12px; color:var(--text-muted);">
+            <input id="cc-clear-password" type="checkbox">
+            <span>Clear saved statement password</span>
+          </label>
+        </div>
+        <div id="cc-form-error" class="error-text"></div>
+      </section>
+
+      <section id="cards-grid" class="cards-grid" aria-label="Configured credit cards"></section>
+    </div>
+  </div>
+
+  <!-- Add / Edit Expense Modal -->
+  <div id="expense-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="expense-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="expense-modal-title">Add Expense</h2>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="expense-modal">✕</button>
+      </div>
+      <form id="expense-modal-form">
+        <div class="form-grid">
+          <div class="field form-full">
+            <label for="modal-title">Title</label>
+            <input id="modal-title" class="input" type="text" required maxlength="150" placeholder="What did you spend on?">
+          </div>
+          <div class="field">
+            <label for="modal-amount">Amount</label>
+            <input id="modal-amount" class="input" type="number" step="0.01" min="0.01" required>
+          </div>
+          <div class="field">
+            <label for="modal-date">Date</label>
+            <input id="modal-date" class="input" type="date" required>
+          </div>
+          <div class="field">
+            <label for="modal-category">Category</label>
+            <select id="modal-category" class="select" required></select>
+          </div>
+          <div class="field">
+            <label for="modal-payment">Payment Method</label>
+            <select id="modal-payment" class="select">
+              {% for pm in initial_state.payment_methods %}
+              <option value="{{ pm.value }}">{{ pm.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="field form-full">
+            <label for="modal-card">Credit Card (Optional — uses card billing cycle for monthly spend)</label>
+            <select id="modal-card" class="select"></select>
+          </div>
+          <div class="field form-full">
+            <label for="modal-notes">Notes (optional)</label>
+            <textarea id="modal-notes" class="textarea" rows="2" placeholder="Merchant, receipt reference, or memo..."></textarea>
+          </div>
+          <div class="form-full">
+            <label class="checkbox-row">
+              <input id="modal-recurring" type="checkbox">
+              <span>Mark as recurring monthly expense</span>
+            </label>
+          </div>
+        </div>
+        <div id="expense-modal-error" class="error-text"></div>
+        <div class="modal-footer">
+          <button class="btn" type="button" data-close-modal="expense-modal">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save Expense</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Categories Modal (No Budgets) -->
+  <div id="categories-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="cat-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="cat-modal-title">Categories</h2>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="categories-modal">✕</button>
+      </div>
+      <div id="cat-manager-list" class="cat-manager-list"></div>
+      <form id="cat-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="cat-name">Category Name</label>
+            <input id="cat-name" class="input" type="text" required maxlength="60" placeholder="e.g. Travel">
+          </div>
+          <div class="field">
+            <label for="cat-color">Color</label>
+            <input id="cat-color" class="input" type="color" value="#6366f1" style="height:38px; padding:3px;">
+          </div>
+        </div>
+        <div id="cat-modal-error" class="error-text"></div>
+        <div class="modal-footer">
+          <button id="cat-cancel-edit-btn" class="btn" type="button" style="display:none;">Cancel Edit</button>
+          <button id="cat-submit-btn" class="btn btn-primary" type="submit">Add Category</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Currency Settings Modal (No Budgets) -->
+  <div id="settings-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal">
+      <div class="modal-header">
+        <h2 id="settings-modal-title">Currency Settings</h2>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="settings-modal">✕</button>
+      </div>
+      <form id="settings-form">
+        <div class="form-grid">
+          <div class="field form-full">
+            <label for="settings-currency">Currency</label>
+            <select id="settings-currency" class="select">
+              {% for opt in initial_state.currency_options %}
+              <option value="{{ opt.code }}">{{ opt.label }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <div id="settings-modal-error" class="error-text"></div>
+        <div class="modal-footer">
+          <button class="btn" type="button" data-close-modal="settings-modal">Cancel</button>
+          <button class="btn btn-primary" type="submit">Save Currency</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Upload Credit Card PDF Statement Modal -->
+  <div id="pdf-import-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pdf-modal-title">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="pdf-modal-title">Upload Credit Card PDF Statement</h2>
+        <button class="btn btn-ghost btn-sm" type="button" data-close-modal="pdf-import-modal">✕</button>
+      </div>
+
+      <form id="pdf-upload-form">
+        <div class="form-grid">
+          <div class="field">
+            <label for="pdf-card">Credit Card</label>
+            <select id="pdf-card" class="select"></select>
+          </div>
+          <div class="field">
+            <label for="pdf-default-category">Fallback Category</label>
+            <select id="pdf-default-category" class="select" required></select>
+          </div>
+          <div class="field">
+            <label for="pdf-file">PDF Statement File</label>
+            <input id="pdf-file" class="input" type="file" accept=".pdf,application/pdf" required>
+          </div>
+          <div class="field">
+            <label for="pdf-password">PDF Password (Optional Override)</label>
+            <input id="pdf-password" class="input" type="password" placeholder="Uses saved card password if blank" autocomplete="off">
+          </div>
+        </div>
+        <div id="pdf-upload-error" class="error-text"></div>
+        <div class="modal-footer" style="margin-top:12px;">
+          <button class="btn" type="button" data-close-modal="pdf-import-modal">Cancel</button>
+          <button id="pdf-parse-btn" class="btn btn-primary" type="submit">Parse Statement</button>
+        </div>
+      </form>
+
+      <div id="pdf-preview-section" style="display:none;">
+        <div style="display:flex; align-items:center; justify-content:space-between; margin-top:14px;">
+          <strong id="pdf-preview-summary" style="font-size:13px;"></strong>
+          <label class="checkbox-row" style="font-size:12px;">
+            <input id="pdf-select-all" type="checkbox" checked>
+            <span>Select all debits</span>
+          </label>
+        </div>
+        <div class="pdf-preview-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:30px;"></th>
+                <th>Date</th>
+                <th>Description</th>
+                <th>Category</th>
+                <th style="text-align:right;">Amount</th>
+              </tr>
+            </thead>
+            <tbody id="pdf-preview-tbody"></tbody>
+          </table>
+        </div>
+        <div class="modal-footer">
+          <button id="pdf-confirm-btn" class="btn btn-primary" type="button">Import Selected Expenses</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  {{ initial_state|json_script:"initial-state" }}
+  <script src="{% static 'js/app.js' %}?v=20261208pdf"></script>
+</body>
+</html>
