@@ -113,6 +113,22 @@
     const s = state.summary;
     const isAllTime = state.filters.month === 'all';
     const isCycle = state.filters.basis === 'cycle';
+    const selectedCard = state.filters.credit_card
+      ? (state.credit_cards || []).find(c => String(c.id) === String(state.filters.credit_card))
+      : null;
+
+    document.getElementById('kpi-total-label').textContent = selectedCard
+      ? `${selectedCard.name} Bill`
+      : 'Monthly Spend';
+    document.getElementById('trend-title').textContent = selectedCard
+      ? `Spending Trend — ${selectedCard.name}`
+      : 'Spending Trend';
+    document.getElementById('category-title').textContent = selectedCard
+      ? `Category Breakdown — ${selectedCard.name}`
+      : 'Category Breakdown';
+    document.getElementById('ledger-title').textContent = selectedCard
+      ? `Expense Ledger — ${selectedCard.name}`
+      : 'Expense Ledger';
 
     document.getElementById('kpi-total').textContent = fmtMoney(s.total_spent);
 
@@ -131,23 +147,49 @@
       changeEl.innerHTML = `${basisPill} <span class="pill ${cls}">${sign}${s.month_change_pct}% vs prev</span>`;
     }
 
+    const cardLabelEl = document.getElementById('kpi-card-label');
     const cardTotalEl = document.getElementById('kpi-card-total');
     const cardMetaEl = document.getElementById('kpi-card-meta');
-    cardTotalEl.textContent = fmtMoney(s.card_cycle_total);
-    if (!state.credit_cards || state.credit_cards.length === 0) {
-      cardMetaEl.innerHTML = `No cards added yet (<button type="button" id="goto-cards-link" class="btn btn-ghost btn-sm" style="padding:0 4px; color:var(--accent);">Add card</button>)`;
-      const link = document.getElementById('goto-cards-link');
-      if (link) link.addEventListener('click', () => switchTab('cards'));
-    } else if (s.next_payment_due) {
-      const d = s.next_payment_due;
-      const dueMsg = d.days_until_due === 0
-        ? 'due today'
-        : d.days_until_due > 0
-          ? `in ${d.days_until_due}d`
-          : `${Math.abs(d.days_until_due)}d ago`;
-      cardMetaEl.textContent = `Next payment: ${d.name} (${d.payment_due_label}, ${dueMsg})`;
+
+    if (selectedCard) {
+      cardLabelEl.textContent = isAllTime ? 'Card Cycle Config' : 'Billing Cycle & Due';
+      if (isAllTime) {
+        cardTotalEl.textContent = `Day ${selectedCard.billing_cycle_start_day}`;
+        cardTotalEl.style.fontSize = '21px';
+        cardMetaEl.textContent = `Cycle starts day ${selectedCard.billing_cycle_start_day} · Due day ${selectedCard.payment_due_day}`;
+      } else if (isCycle) {
+        cardTotalEl.textContent = selectedCard.payment_due_label;
+        cardTotalEl.style.fontSize = '20px';
+        const dueMsg = selectedCard.days_until_due === 0
+          ? 'due today'
+          : selectedCard.days_until_due > 0
+            ? `due in ${selectedCard.days_until_due}d`
+            : `closed ${Math.abs(selectedCard.days_until_due)}d ago`;
+        cardMetaEl.textContent = `Cycle: ${selectedCard.cycle_label} (${dueMsg})`;
+      } else {
+        cardTotalEl.textContent = fmtMoney(selectedCard.cycle_spend);
+        cardTotalEl.style.fontSize = '';
+        cardMetaEl.textContent = `Statement cycle total (${selectedCard.cycle_label})`;
+      }
     } else {
-      cardMetaEl.textContent = `${state.credit_cards.length} active cards`;
+      cardLabelEl.textContent = 'Credit Card Cycles';
+      cardTotalEl.style.fontSize = '';
+      cardTotalEl.textContent = fmtMoney(s.card_cycle_total);
+      if (!state.credit_cards || state.credit_cards.length === 0) {
+        cardMetaEl.innerHTML = `No cards added yet (<button type="button" id="goto-cards-link" class="btn btn-ghost btn-sm" style="padding:0 4px; color:var(--accent);">Add card</button>)`;
+        const link = document.getElementById('goto-cards-link');
+        if (link) link.addEventListener('click', () => switchTab('cards'));
+      } else if (s.next_payment_due) {
+        const d = s.next_payment_due;
+        const dueMsg = d.days_until_due === 0
+          ? 'due today'
+          : d.days_until_due > 0
+            ? `in ${d.days_until_due}d`
+            : `${Math.abs(d.days_until_due)}d ago`;
+        cardMetaEl.textContent = `Next payment: ${d.name} (${d.payment_due_label}, ${dueMsg})`;
+      } else {
+        cardMetaEl.textContent = `${state.credit_cards.length} active cards`;
+      }
     }
 
     document.getElementById('kpi-count').textContent = String(s.transaction_count);
@@ -191,7 +233,7 @@
     const padB = 28;
     const plotW = width - padL - padR;
     const plotH = height - padT - padB;
-    const maxVal = Math.max(...items.map(i => i.total), 1);
+    const maxVal = Math.max(...items.map(i => Math.abs(i.total)), 1);
 
     const barGap = items.length > 20 ? 3 : 10;
     const barW = Math.max(4, (plotW - barGap * (items.length - 1)) / items.length);
@@ -210,9 +252,10 @@
     let bars = '';
     items.forEach((item, idx) => {
       const x = padL + idx * (barW + barGap);
-      const barH = item.total > 0 ? Math.max(3, (item.total / maxVal) * plotH) : 0;
+      const absTotal = Math.abs(item.total);
+      const barH = item.total !== 0 ? Math.max(3, (absTotal / maxVal) * plotH) : 0;
       const y = padT + plotH - barH;
-      const fill = item.total > 0 ? 'var(--accent)' : 'var(--border)';
+      const fill = item.total < 0 ? 'var(--emerald)' : item.total > 0 ? 'var(--accent)' : 'var(--border)';
 
       bars += `
         <rect
@@ -323,6 +366,7 @@
       { id: 'quick-card', includeAll: true, items: state.credit_cards, allLabel: 'No Card' },
       { id: 'modal-card', includeAll: true, items: state.credit_cards, allLabel: 'No Card (Use Calendar Month)' },
       { id: 'pdf-card', includeAll: true, items: state.credit_cards, allLabel: 'No Card (Assign Later)' },
+      { id: 'top-card-select', includeAll: true, items: state.credit_cards, allLabel: 'All Cards & Expenses' },
       { id: 'filter-card', includeAll: true, items: state.credit_cards, allLabel: 'All Cards' },
     ].forEach(({ id, includeAll, items, allLabel }) => {
       const el = document.getElementById(id);
@@ -344,7 +388,10 @@
     if (state.filters.category) {
       document.getElementById('filter-category').value = String(state.filters.category);
     }
-    document.getElementById('filter-card').value = state.filters.credit_card ? String(state.filters.credit_card) : '';
+    const cardStr = state.filters.credit_card ? String(state.filters.credit_card) : '';
+    document.getElementById('filter-card').value = cardStr;
+    document.getElementById('top-card-select').value = cardStr;
+    document.getElementById('top-card-clear-btn').style.display = cardStr ? 'inline-flex' : 'none';
   }
 
   function renderExpensesTable() {
@@ -869,6 +916,19 @@
     refreshExpensesAndSummary();
   });
 
+  document.getElementById('top-card-select').addEventListener('change', e => {
+    state.filters.credit_card = e.target.value;
+    if (e.target.value && state.activeTab !== 'expenses') {
+      switchTab('expenses');
+    }
+    refreshExpensesAndSummary();
+  });
+
+  document.getElementById('top-card-clear-btn').addEventListener('click', () => {
+    state.filters.credit_card = '';
+    refreshExpensesAndSummary();
+  });
+
   document.getElementById('filter-payment').addEventListener('change', e => {
     state.filters.payment_method = e.target.value;
     refreshExpensesAndSummary();
@@ -900,6 +960,7 @@
     };
     document.getElementById('filter-category').value = '';
     document.getElementById('filter-card').value = '';
+    document.getElementById('top-card-select').value = '';
     document.getElementById('filter-payment').value = '';
     document.getElementById('filter-recurring').value = '';
     document.getElementById('filter-search').value = '';

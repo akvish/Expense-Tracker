@@ -42,11 +42,19 @@
         <button type="button" data-tab="cards" role="tab" aria-selected="false">Credit Cards</button>
       </div>
 
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <span style="font-size:12px; color:var(--text-muted); font-weight:600;">Monthly Spend Basis:</span>
-        <div class="segmented" role="group" aria-label="Monthly spend calculation basis">
-          <button type="button" class="active" data-basis="cycle">Billing Cycle</button>
-          <button type="button" data-basis="calendar">Calendar Month</button>
+      <div style="display:flex; align-items:center; gap:14px; flex-wrap:wrap;">
+        <div style="display:flex; align-items:center; gap:6px;">
+          <label for="top-card-select" style="font-size:12px; color:var(--text-muted); font-weight:600;">Card:</label>
+          <select id="top-card-select" class="select" style="padding:5px 10px; font-size:13px;" aria-label="Select credit card"></select>
+          <button id="top-card-clear-btn" class="btn btn-sm" type="button" style="display:none;">Clear</button>
+        </div>
+
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span style="font-size:12px; color:var(--text-muted); font-weight:600;">Monthly Spend Basis:</span>
+          <div class="segmented" role="group" aria-label="Monthly spend calculation basis">
+            <button type="button" class="active" data-basis="cycle">Billing Cycle</button>
+            <button type="button" data-basis="calendar">Calendar Month</button>
+          </div>
         </div>
       </div>
     </nav>
@@ -56,13 +64,13 @@
       <!-- KPI Summary -->
       <section class="kpi-grid" aria-label="Spending summary">
         <article class="card">
-          <div class="kpi-label">Monthly Spend</div>
+          <div id="kpi-total-label" class="kpi-label">Monthly Spend</div>
           <div id="kpi-total" class="kpi-value tabular-nums">$0.00</div>
           <div id="kpi-change" class="kpi-meta"></div>
         </article>
 
         <article class="card">
-          <div class="kpi-label">Credit Card Cycles</div>
+          <div id="kpi-card-label" class="kpi-label">Credit Card Cycles</div>
           <div id="kpi-card-total" class="kpi-value tabular-nums">$0.00</div>
           <div id="kpi-card-meta" class="kpi-meta"></div>
         </article>
@@ -84,7 +92,7 @@
       <section class="analytics-grid">
         <article class="card">
           <div class="card-header">
-            <h2 class="card-title">Spending Trend</h2>
+            <h2 id="trend-title" class="card-title">Spending Trend</h2>
             <div class="segmented" role="tablist" aria-label="Trend timeframe">
               <button type="button" class="active" data-trend="daily">Cycle / Daily</button>
               <button type="button" data-trend="monthly">6 Months</button>
@@ -98,7 +106,7 @@
 
         <article class="card">
           <div class="card-header">
-            <h2 class="card-title">Category Breakdown</h2>
+            <h2 id="category-title" class="card-title">Category Breakdown</h2>
             <span style="font-size:12px; color:var(--text-muted);">Click to filter</span>
           </div>
           <div class="donut-layout">
@@ -147,7 +155,7 @@
       <section class="card" aria-label="Expense history">
         <div class="card-header">
           <div>
-            <h2 class="card-title">Expense Ledger</h2>
+            <h2 id="ledger-title" class="card-title">Expense Ledger</h2>
             <span id="cycle-window-note" style="font-size:12px; color:var(--text-muted);"></span>
           </div>
           <span id="ledger-count" class="pill pill-neutral">0 shown</span>
@@ -418,6 +426,6 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   {{ initial_state|json_script:"initial-state" }}
-  <script src="{% static 'js/app.js' %}?v=20261209refund"></script>
+  <script src="{% static 'js/app.js' %}?v=20261209cardfilter"></script>
 </body>
 </html>
