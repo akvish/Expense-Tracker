@@ -40,7 +40,7 @@ SUMMARY_SKIP_KEYWORDS = (
     'total credits',
 )
 
-CREDIT_KEYWORDS = (
+BILL_PAYMENT_KEYWORDS = (
     'payment received',
     'netbanking transfer',
     'bbps payment',
@@ -49,9 +49,14 @@ CREDIT_KEYWORDS = (
     'autopay',
     'auto pay',
     'thank you',
+)
+
+REFUND_KEYWORDS = (
     'refund',
     'cashback',
     'reversal',
+    'chargeback',
+    'credit memo',
 )
 
 CATEGORY_KEYWORDS = {
@@ -378,22 +383,24 @@ def _parse_single_text(text, categories, default_category_id, credit_cards=None,
 
         crdr = (amt_match.group('crdr') or amt_match.group('crdr_paren') or '').upper().rstrip('.')
         sign = amt_match.group('sign') or ''
-        is_credit = (
-            crdr == 'CR'
-            or sign == '-'
-            or any(kw in desc.lower() for kw in CREDIT_KEYWORDS)
-        )
+        desc_lower = desc.lower()
+        is_bill_payment = any(kw in desc_lower for kw in BILL_PAYMENT_KEYWORDS)
+        has_refund_kw = any(kw in desc_lower for kw in REFUND_KEYWORDS)
+        is_credit = crdr == 'CR' or sign == '-' or is_bill_payment or has_refund_kw
+        is_refund = has_refund_kw or (is_credit and not is_bill_payment)
 
+        signed_amount = -float(amount) if is_credit else float(amount)
         row_card_id = detected_card if detected_card is not None else active_card_id
         cat_id = _guess_category_id(desc, categories, default_category_id)
         transactions.append({
             'date': tx_date.isoformat(),
             'title': desc[:150],
-            'amount': float(amount),
+            'amount': signed_amount,
             'category_id': cat_id,
             'credit_card_id': row_card_id,
             'is_credit': is_credit,
-            'selected': not is_credit,
+            'is_refund': is_refund,
+            'selected': not is_bill_payment,
         })
 
     return transactions

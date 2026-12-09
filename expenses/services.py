@@ -426,7 +426,7 @@ def build_summary(filtered_qs, filter_meta):
     }
 
 
-def parse_decimal(value, field_name, errors, allow_none=False):
+def parse_decimal(value, field_name, errors, allow_none=False, allow_negative=False):
     if value in (None, ''):
         if allow_none:
             return None
@@ -437,7 +437,10 @@ def parse_decimal(value, field_name, errors, allow_none=False):
     except (InvalidOperation, ValueError, TypeError):
         errors[field_name] = 'Enter a valid monetary amount.'
         return None
-    if dec <= 0:
+    if dec == 0:
+        errors[field_name] = 'Amount cannot be zero.'
+        return None
+    if not allow_negative and dec < 0:
         errors[field_name] = 'Amount must be greater than zero.'
         return None
     return dec
@@ -467,7 +470,7 @@ def parse_expense_payload(data):
     else:
         cleaned['title'] = title
 
-    amount = parse_decimal(data.get('amount'), 'amount', errors)
+    amount = parse_decimal(data.get('amount'), 'amount', errors, allow_negative=True)
     if amount is not None:
         cleaned['amount'] = amount
 

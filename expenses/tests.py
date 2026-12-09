@@ -227,7 +227,7 @@ class ExpenseTrackerTests(TestCase):
     def test_expense_validation_errors(self):
         resp = self.client.post(
             reverse('expenses:api_expenses'),
-            data=json.dumps({'title': '', 'amount': '-5', 'category_id': 99999}),
+            data=json.dumps({'title': '', 'amount': '0', 'category_id': 99999}),
             content_type='application/json',
         )
         self.assertEqual(resp.status_code, 400)
@@ -432,7 +432,68 @@ class ExpenseTrackerTests(TestCase):
         self.assertTrue(txs[2]['selected'])
 
         self.assertTrue(txs[3]['is_credit'])
+        self.assertFalse(txs[3]['is_refund'])
+        self.assertAlmostEqual(txs[3]['amount'], -2699.0)
         self.assertFalse(txs[3]['selected'])
+
+    def test_refund_transactions_have_negative_amounts_and_reduce_spend(self):
+        card = CreditCard.objects.create(
+            name='Refund Test Card',
+            last_four='7777',
+            billing_cycle_start_day=15,
+            payment_due_day=5,
+        )
+        pdf_bytes = self._build_encrypted_statement_pdf([
+            '20/11/2026 SWIGGY ORDER 1,000.00',
+            '22/11/2026 SWIGGY REFUND 250.00 CR',
+            '23/11/2026 AMAZON CASHBACK 50.00',
+            '24/11/2026 BBPS PAYMENT RECEIVED 700.00 CR',
+        ], password='')
+
+        parsed = self.client.post(
+            reverse('expenses:api_import_pdf_statement'),
+            {
+                'pdf_file': SimpleUploadedFile('refunds.pdf', pdf_bytes, content_type='application/pdf'),
+                'credit_card_id': str(card.id),
+            },
+        )
+        self.assertEqual(parsed.status_code, 200)
+        txs = parsed.json()['transactions']
+        self.assertEqual(len(txs), 4)
+
+        self.assertAlmostEqual(txs[0]['amount'], 1000.0)
+        self.assertTrue(txs[0]['selected'])
+
+        self.assertTrue(txs[1]['is_refund'])
+        self.assertAlmostEqual(txs[1]['amount'], -250.0)
+        self.assertTrue(txs[1]['selected'])
+
+        self.assertTrue(txs[2]['is_refund'])
+        self.assertAlmostEqual(txs[2]['amount'], -50.0)
+        self.assertTrue(txs[2]['selected'])
+
+        self.assertFalse(txs[3]['is_refund'])
+        self.assertAlmostEqual(txs[3]['amount'], -700.0)
+        self.assertFalse(txs[3]['selected'])
+
+        confirm = self.client.post(
+            reverse('expenses:api_import_pdf_confirm'),
+            data=json.dumps({
+                'credit_card_id': card.id,
+                'items': [t for t in txs if t['selected']],
+            }),
+            content_type='application/json',
+        )
+        self.assertEqual(confirm.status_code, 201)
+        self.assertEqual(confirm.json()['imported_count'], 3)
+
+        cycle_resp = self.client.get(
+            reverse('expenses:api_expenses'),
+            {'month': '2026-12', 'basis': 'cycle', 'credit_card': card.id},
+        )
+        self.assertEqual(cycle_resp.status_code, 200)
+        # 1000 - 250 - 50 = 700 net monthly spend
+        self.assertAlmostEqual(cycle_resp.json()['summary']['total_spent'], 700.0)
 
     def test_icici_combined_multi_card_statement_parsing(self):
         c1 = CreditCard.objects.create(
@@ -478,6 +539,8 @@ class ExpenseTrackerTests(TestCase):
 
         self.assertEqual(txs[3]['credit_card_id'], c2.id)
         self.assertTrue(txs[3]['is_credit'])
+        self.assertFalse(txs[3]['is_refund'])
+        self.assertAlmostEqual(txs[3]['amount'], -2699.0)
         self.assertFalse(txs[3]['selected'])
 
         confirm = self.client.post(

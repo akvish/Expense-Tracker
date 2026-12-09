@@ -28,10 +28,11 @@
     const num = Number(value || 0);
     const sym = state.settings.currency_symbol || '$';
     const decimals = state.settings.currency_code === 'JPY' ? 0 : 2;
-    return `${sym}${num.toLocaleString(undefined, {
+    const absStr = Math.abs(num).toLocaleString(undefined, {
       minimumFractionDigits: decimals,
       maximumFractionDigits: decimals,
-    })}`;
+    });
+    return num < 0 ? `-${sym}${absStr}` : `${sym}${absStr}`;
   }
 
   function escapeHtml(str) {
@@ -267,12 +268,13 @@
       return;
     }
 
-    const total = breakdown.reduce((acc, c) => acc + c.total, 0) || 1;
+    const positiveItems = breakdown.filter(c => c.total > 0);
+    const total = positiveItems.reduce((acc, c) => acc + c.total, 0) || 1;
     const r = 52;
     const circumference = 2 * Math.PI * r;
     let offset = 0;
 
-    const segments = breakdown.map(cat => {
+    const segments = positiveItems.map(cat => {
       const dash = (cat.total / total) * circumference;
       const seg = `<circle cx="70" cy="70" r="${r}" fill="none" stroke="${escapeHtml(cat.color)}" stroke-width="18" stroke-dasharray="${dash} ${circumference - dash}" stroke-dashoffset="${-offset}" />`;
       offset += dash;
@@ -362,8 +364,12 @@
     }
 
     tbody.innerHTML = state.expenses.map(exp => {
+      const isRefund = Number(exp.amount) < 0;
       const recurringBadge = exp.is_recurring
         ? `<span class="pill pill-emerald" title="Recurring expense">Recurring</span>`
+        : '';
+      const refundBadge = isRefund
+        ? `<span class="pill pill-emerald" title="Refund / credit">Refund</span>`
         : '';
       const notesHtml = exp.notes
         ? `<div class="expense-notes">${escapeHtml(exp.notes)}</div>`
@@ -377,6 +383,7 @@
           <td>
             <div style="font-weight:600; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
               <span>${escapeHtml(exp.title)}</span>
+              ${refundBadge}
               ${recurringBadge}
             </div>
             ${notesHtml}
@@ -388,7 +395,7 @@
             </span>
           </td>
           <td>${escapeHtml(exp.payment_method_label)}${cardBadge}</td>
-          <td class="amount-cell tabular-nums">${fmtMoney(exp.amount)}</td>
+          <td class="amount-cell tabular-nums" ${isRefund ? 'style="color:var(--emerald);"' : ''}>${fmtMoney(exp.amount)}</td>
           <td class="actions-cell">
             <button type="button" class="btn btn-ghost btn-sm edit-expense-btn" data-id="${exp.id}">Edit</button>
             <button type="button" class="btn btn-danger btn-sm delete-expense-btn" data-id="${exp.id}">Delete</button>
@@ -950,19 +957,26 @@
       }),
     ].join('');
 
-    tbody.innerHTML = state.parsedPdfTransactions.map((tx, idx) => `
+    tbody.innerHTML = state.parsedPdfTransactions.map((tx, idx) => {
+      const badge = tx.is_refund
+        ? '<span class="pill pill-emerald" style="margin-top:2px;">Refund</span>'
+        : tx.is_credit
+          ? '<span class="pill pill-neutral" style="margin-top:2px;">Bill Payment</span>'
+          : '';
+      return `
       <tr>
         <td><input type="checkbox" class="pdf-row-cb" data-idx="${idx}" ${tx.selected ? 'checked' : ''}></td>
         <td><input type="date" class="input pdf-row-date" data-idx="${idx}" value="${escapeHtml(tx.date)}"></td>
         <td>
           <input type="text" class="input pdf-row-title" data-idx="${idx}" value="${escapeHtml(tx.title)}" style="width:100%;">
-          ${tx.is_credit ? '<span class="pill pill-neutral" style="margin-top:2px;">Credit / Payment</span>' : ''}
+          ${badge}
         </td>
         <td><select class="select pdf-row-card" data-idx="${idx}">${cardOptions(tx.credit_card_id)}</select></td>
         <td><select class="select pdf-row-cat" data-idx="${idx}">${catOptions(tx.category_id)}</select></td>
-        <td style="text-align:right;"><input type="number" step="0.01" min="0.01" class="input pdf-row-amt" data-idx="${idx}" value="${tx.amount}" style="width:95px; text-align:right;"></td>
+        <td style="text-align:right;"><input type="number" step="0.01" class="input pdf-row-amt" data-idx="${idx}" value="${tx.amount}" style="width:95px; text-align:right;"></td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
 
     tbody.querySelectorAll('.pdf-row-cb').forEach(cb => {
       cb.addEventListener('change', () => {
