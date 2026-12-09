@@ -495,6 +495,38 @@ class ExpenseTrackerTests(TestCase):
         # 1000 - 250 - 50 = 700 net monthly spend
         self.assertAlmostEqual(cycle_resp.json()['summary']['total_spent'], 700.0)
 
+    def test_icici_spaced_commas_dash_placeholders_and_default_preference(self):
+        from .pdf_parser import parse_statement_transactions
+        from .services import serialize_category
+
+        categories = [serialize_category(c) for c in Category.objects.all()]
+        default_text = '\n'.join([
+            '20/11/2026 98765432101 SWIGGY BANGALORE - 450.00',
+            '21/11/2026 98765432102 AMAZON INDIA - - 1,23,456.78',
+            '22/11/2026 98765432103 OPENAI USD 20.00',
+            '1,720.00',
+            '23/11/2026 98765432104 ZOMATO REFUND -250.00',
+        ])
+        layout_text = '\n'.join([
+            '20/11/2026 98765432101 SWIGGY BANGALORE - 450.00',
+            '21/11/2026 98765432102 AMAZON INDIA - - 1, 23, 456.78',
+            '22/11/2026 98765432103 OPENAI USD 20.00 1, 720.00',
+            '23/11/2026 98765432104 ZOMATO REFUND -250.00',
+        ])
+        txs = parse_statement_transactions(default_text, layout_text, categories, self.food.id)
+        self.assertEqual(len(txs), 4)
+        self.assertAlmostEqual(txs[0]['amount'], 450.0)
+        self.assertFalse(txs[0]['is_refund'])
+        self.assertAlmostEqual(txs[1]['amount'], 123456.78)
+        self.assertAlmostEqual(txs[2]['amount'], 1720.0)
+        self.assertAlmostEqual(txs[3]['amount'], -250.0)
+        self.assertTrue(txs[3]['is_refund'])
+
+        # Also ensure layout_text alone with spaced commas still parses full amount
+        txs_layout = parse_statement_transactions('', layout_text, categories, self.food.id)
+        self.assertAlmostEqual(txs_layout[1]['amount'], 123456.78)
+        self.assertAlmostEqual(txs_layout[2]['amount'], 1720.0)
+
     def test_icici_combined_multi_card_statement_parsing(self):
         c1 = CreditCard.objects.create(
             name='ICICI Coral',
@@ -552,3 +584,113 @@ class ExpenseTrackerTests(TestCase):
         self.assertEqual(confirm.json()['imported_count'], 3)
         self.assertEqual(Expense.objects.filter(credit_card=c1).count(), 2)
         self.assertEqual(Expense.objects.filter(credit_card=c2).count(), 1)
+
+    def test_icici_vartaset2_and_invisible_decoy_layer_parsing(self):
+        c1 = CreditCard.objects.create(
+            name='Sapphiro Amex',
+            last_four='6007',
+            billing_cycle_start_day=24,
+            payment_due_day=11,
+        )
+        c2 = CreditCard.objects.create(
+            name='Sapphiro RuPay',
+            last_four='4000',
+            billing_cycle_start_day=24,
+            payment_due_day=11,
+        )
+
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        f_normal = DictionaryObject({
+            NameObject('/Type'): NameObject('/Font'),
+            NameObject('/Subtype'): NameObject('/Type1'),
+            NameObject('/BaseFont'): NameObject('/Mulish-SemiBold'),
+        })
+        f_varta = DictionaryObject({
+            NameObject('/Type'): NameObject('/Font'),
+            NameObject('/Subtype'): NameObject('/Type1'),
+            NameObject('/BaseFont'): NameObject('/VartaSet2'),
+        })
+        page[NameObject('/Resources')] = DictionaryObject({
+            NameObject('/Font'): DictionaryObject({
+                NameObject('/F'): writer._add_object(f_normal),
+                NameObject('/F1'): writer._add_object(f_varta),
+            }),
+        })
+        stream_ops = [
+            # Invisible 3 Tr decoy layer with scaled-down (÷ 1.2) amounts
+            'q',
+            '3 Tr',
+            'BT',
+            '/F 6 Tf',
+            '50 740 Td',
+            '(3747XXXXXXXX6007) Tj',
+            '0 -14 Td (21/11/2026 14619946148 Razorpay*ZOMATO Gurugram IN 9 404.69) Tj',
+            '0 -14 Td (6528XXXXXXXX4000) Tj',
+            '0 -14 Td (22/11/2026 14622318077 UPI-162814391818-Thalasse ry cafe IN 0 33.33) Tj',
+            'ET',
+            'Q',
+            # Visible layer using VartaSet2 substitution font for amounts
+            'BT',
+            '/F 6 Tf',
+            '50 740 Td',
+            '(3747XXXXXXXX6007) Tj',
+            '0 -14 Td (21/11/2026 14619946148 Razorpay*ZOMATO Gurugram IN 9 ) Tj',
+            '/F1 6 Tf (KOL.MJ) Tj',
+            '/F 6 Tf',
+            '0 -14 Td (6528XXXXXXXX4000) Tj',
+            '0 -14 Td (22/11/2026 14622318077 UPI-162814391818-Thalasse ry cafe IN 0 ) Tj',
+            '/F1 6 Tf (KQ.QQ) Tj',
+            '/F 6 Tf',
+            '0 -14 Td (22/11/2026 14622236570 UPI-160312487631-HOUSE OF KONKAN IN 24 ) Tj',
+            '/F1 6 Tf [(H,IHO.QQ)] TJ',
+            'ET',
+        ]
+        content_stream = DecodedStreamObject()
+        content_stream.set_data('\n'.join(stream_ops).encode('latin-1'))
+        page[NameObject('/Contents')] = writer._add_object(content_stream)
+        buf = io.BytesIO()
+        writer.write(buf)
+
+        parsed = self.client.post(
+            reverse('expenses:api_import_pdf_statement'),
+            {'pdf_file': SimpleUploadedFile('sapphiro.pdf', buf.getvalue(), content_type='application/pdf')},
+        )
+        self.assertEqual(parsed.status_code, 200)
+        txs = parsed.json()['transactions']
+        self.assertEqual(len(txs), 3)
+        self.assertEqual(txs[0]['credit_card_id'], c1.id)
+        self.assertAlmostEqual(txs[0]['amount'], 485.63)
+        self.assertEqual(txs[1]['credit_card_id'], c2.id)
+        self.assertEqual(txs[1]['title'], 'UPI-162814391818-Thalasse ry cafe IN')
+        self.assertAlmostEqual(txs[1]['amount'], 40.00)
+        self.assertEqual(txs[2]['credit_card_id'], c2.id)
+        self.assertAlmostEqual(txs[2]['amount'], 1218.00)
+
+    def test_ocr_only_invisible_text_layer_is_preserved(self):
+        writer = PdfWriter()
+        page = writer.add_blank_page(width=612, height=792)
+        font = DictionaryObject({
+            NameObject('/Type'): NameObject('/Font'),
+            NameObject('/Subtype'): NameObject('/Type1'),
+            NameObject('/BaseFont'): NameObject('/Helvetica'),
+        })
+        page[NameObject('/Resources')] = DictionaryObject({
+            NameObject('/Font'): DictionaryObject({NameObject('/F1'): writer._add_object(font)}),
+        })
+        content_stream = DecodedStreamObject()
+        content_stream.set_data(
+            b'q\n3 Tr\nBT\n/F1 11 Tf\n50 740 Td\n(22/11/2026 CAFE COFFEE DAY 120.00) Tj\nET\nQ'
+        )
+        page[NameObject('/Contents')] = writer._add_object(content_stream)
+        buf = io.BytesIO()
+        writer.write(buf)
+
+        parsed = self.client.post(
+            reverse('expenses:api_import_pdf_statement'),
+            {'pdf_file': SimpleUploadedFile('ocr_only.pdf', buf.getvalue(), content_type='application/pdf')},
+        )
+        self.assertEqual(parsed.status_code, 200)
+        txs = parsed.json()['transactions']
+        self.assertEqual(len(txs), 1)
+        self.assertAlmostEqual(txs[0]['amount'], 120.00)

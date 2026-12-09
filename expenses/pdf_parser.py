@@ -5,6 +5,7 @@ from decimal import Decimal, InvalidOperation
 from django.utils import timezone
 from pypdf import PdfReader
 from pypdf.errors import DependencyError
+from pypdf.generic import ArrayObject, ByteStringObject, ContentStream, NameObject, TextStringObject
 
 
 class PdfPasswordError(Exception):
@@ -124,16 +125,22 @@ LEADING_PREFIX_PATTERNS = [
 
 # Match decimal monetary amount near the end, allowing optional trailing Cr/Dr,
 # glyph artifacts ('l', 'C'), or trailing reward points / placeholders ('-', 'NA', integers).
+# Only treat '-' as a negative sign when directly attached to the currency/digits (not column '-' placeholders).
 AMOUNT_EXTRACT_RE = re.compile(
     r'^(?P<desc>.+?)\s+'
-    r'(?:(?P<sign>[+-])\s*)?'
+    r'(?:(?P<sign>[+-])(?=(?:INR|USD|EUR|GBP|CAD|AUD|RS\.?|[₹$€£¥])?\d))?'
     r'(?:(?:INR|USD|EUR|GBP|CAD|AUD|RS\.?)\s*)?'
     r'(?:[₹$€£¥C]\s*)?'
     r'(?P<amount>\d[\d,]*\.\d{2})'
     r'(?:\s*(?:\((?P<crdr_paren>CR|DR|Cr|Dr)\)|(?P<crdr>CR\.?|DR\.?|Cr\.?|Dr\.?)|[lC]))?'
-    r'(?:\s+(?:[+-]?\d{1,6}(?:\s*(?:pts?|points?))?|--?|NA|Nil))?'
-    r'(?:\s*\|\s*(?:[+-]?\d{1,6}|--?|NA))?'
+    r'(?:\s+(?:[+-]?\d[\d,]{0,7}(?:\s*(?:pts?|points?))?|--?|NA|Nil))?'
+    r'(?:\s*\|\s*(?:[+-]?\d[\d,]{0,7}|--?|NA))?'
     r'\s*$'
+)
+
+STANDALONE_AMOUNT_RE = re.compile(
+    r'^\s*(?:[+-]?\s*(?:INR|USD|EUR|GBP|CAD|AUD|RS\.?)?\s*[₹$€£¥C]?\s*)?\d[\d,]*\.\d{2}'
+    r'(?:\s*(?:\((?:CR|DR|Cr|Dr)\)|CR\.?|DR\.?|Cr\.?|Dr\.?|[lC]))?\s*$'
 )
 
 TIMESTAMP_PREFIX_RE = re.compile(
@@ -156,6 +163,109 @@ CARD_LAST4_RE = re.compile(
     r')(\d{4})\b',
     re.IGNORECASE,
 )
+
+
+# ICICI statement PDFs render transaction amounts using the custom 'VartaSet2' font
+# (digits 1-9, 0 mapped to H-P, Q) and embed an invisible (3 Tr) decoy text layer
+# with scaled-down amounts.
+VARTASET2_TEXT_TRANS = str.maketrans('HIJKLMNOPQ', '1234567890')
+VARTASET2_BYTES_TRANS = bytes.maketrans(b'HIJKLMNOPQ', b'1234567890')
+_TEXT_SHOW_OPERATORS = {b'Tj', b'TJ', b"'", b'"'}
+
+
+def _decode_vartaset2_operand(operand):
+    if isinstance(operand, str):
+        return TextStringObject(operand.translate(VARTASET2_TEXT_TRANS))
+    if isinstance(operand, bytes):
+        return ByteStringObject(operand.translate(VARTASET2_BYTES_TRANS))
+    if isinstance(operand, list):
+        return ArrayObject([_decode_vartaset2_operand(item) for item in operand])
+    return operand
+
+
+def _page_font_base_names(page):
+    resources = page.get('/Resources')
+    if not resources:
+        return {}
+    resources = resources.get_object()
+    fonts = resources.get('/Font')
+    if not fonts:
+        return {}
+    fonts = fonts.get_object()
+    base_names = {}
+    for key, ref in fonts.items():
+        try:
+            font_obj = ref.get_object()
+            base_names[str(key)] = str(font_obj.get('/BaseFont', '')).lower()
+        except Exception:
+            continue
+    return base_names
+
+
+def _sanitize_pdf_page(page, reader):
+    """Strip invisible decoy text layers (when visible text exists) and decode VartaSet2 digits."""
+    contents = page.get_contents()
+    if contents is None:
+        return
+
+    cs = ContentStream(contents, reader)
+    font_base_names = _page_font_base_names(page)
+
+    # Only drop rendering-mode-3 (invisible) text when the page also has visible text,
+    # so scanned PDFs that rely solely on an invisible OCR text layer remain readable.
+    tr_stack = []
+    tr_mode = 0
+    has_visible_text = False
+    has_invisible_text = False
+    for operands, operator in cs.operations:
+        if operator == b'q':
+            tr_stack.append(tr_mode)
+        elif operator == b'Q':
+            if tr_stack:
+                tr_mode = tr_stack.pop()
+        elif operator == b'Tr' and operands:
+            try:
+                tr_mode = int(float(operands[0]))
+            except (TypeError, ValueError):
+                pass
+        elif operator in _TEXT_SHOW_OPERATORS:
+            if tr_mode == 3:
+                has_invisible_text = True
+            else:
+                has_visible_text = True
+
+    strip_invisible = has_visible_text and has_invisible_text
+    need_decode = any('vartaset2' in name for name in font_base_names.values())
+    if not strip_invisible and not need_decode:
+        return
+
+    state_stack = []
+    tr_mode = 0
+    current_font = None
+    filtered_ops = []
+
+    for operands, operator in cs.operations:
+        if operator == b'q':
+            state_stack.append((tr_mode, current_font))
+        elif operator == b'Q':
+            if state_stack:
+                tr_mode, current_font = state_stack.pop()
+        elif operator == b'Tr' and operands:
+            try:
+                tr_mode = int(float(operands[0]))
+            except (TypeError, ValueError):
+                pass
+        elif operator == b'Tf' and operands:
+            current_font = str(operands[0])
+        elif operator in _TEXT_SHOW_OPERATORS:
+            if strip_invisible and tr_mode == 3:
+                continue
+            if 'vartaset2' in font_base_names.get(current_font, ''):
+                operands = [_decode_vartaset2_operand(opnd) for opnd in operands]
+        filtered_ops.append((operands, operator))
+
+    cs.operations = filtered_ops
+    page[NameObject('/Contents')] = cs
 
 
 def extract_pdf_text(file_obj, password=''):
@@ -193,6 +303,10 @@ def extract_pdf_text(file_obj, password=''):
     default_pages = []
     layout_pages = []
     for page in reader.pages:
+        try:
+            _sanitize_pdf_page(page, reader)
+        except Exception:
+            pass
         try:
             default_pages.append(page.extract_text() or '')
         except Exception:
@@ -314,16 +428,26 @@ def _clean_description(raw_desc):
     desc = re.sub(r'\s+', ' ', desc).strip(' -–—|')
     # Strip leading ICICI SerNo / RefNo (8-16 digits) at start of description
     desc = re.sub(r'^\d{7,16}\s+', '', desc).strip()
-    # Strip trailing rupee-glyph / currency / sign artifacts before amount
-    desc = re.sub(r'\s+(?:INR|USD|EUR|GBP|RS\.?|C|\+|\-)$', '', desc, flags=re.IGNORECASE).strip()
+    # Strip trailing dash placeholders / rupee-glyph / currency artifacts before amount
+    desc = re.sub(r'(?:\s+(?:INR|USD|EUR|GBP|RS\.?|C|\+|\-|--))+$', '', desc, flags=re.IGNORECASE).strip(' -–—|')
     # Strip trailing integer reward points if they sat before the amount
     desc = re.sub(r'\s+[+-]?\d{1,5}$', '', desc).strip()
     return desc
 
 
+def _normalize_spaced_numbers(line):
+    """Repair spaces inserted after commas in numbers by PDF layout extraction (e.g. '1, 234.56')."""
+    prev = None
+    cur = line
+    while prev != cur:
+        prev = cur
+        cur = re.sub(r'(\d),\s+(\d{2,3}(?:,|\.\d{2}\b))', r'\1,\2', cur)
+    return cur
+
+
 def _parse_single_text(text, categories, default_category_id, credit_cards=None, default_card_id=None):
     today = timezone.localdate()
-    raw_lines = [re.sub(r'\s+', ' ', raw).strip() for raw in text.splitlines()]
+    raw_lines = [_normalize_spaced_numbers(re.sub(r'\s+', ' ', raw).strip()) for raw in text.splitlines()]
     raw_lines = [ln for ln in raw_lines if ln]
 
     # Merge split multi-line rows (e.g. Date on line 1, Description on line 2, Amount on line 3)
@@ -343,9 +467,16 @@ def _parse_single_text(text, categories, default_category_id, credit_cards=None,
                 combined = f'{combined} {nxt}'
                 lookahead += 1
                 if re.search(r'\d[\d,]*\.\d{2}', nxt):
+                    # Also consume an immediate standalone INR amount on the following line (e.g. after 'USD 20.00')
+                    if (i + lookahead) < len(raw_lines) and STANDALONE_AMOUNT_RE.match(raw_lines[i + lookahead]):
+                        combined = f'{combined} {raw_lines[i + lookahead]}'
+                        lookahead += 1
                     break
             merged_lines.append(combined)
             i += lookahead
+        elif tx_date and (i + 1) < len(raw_lines) and STANDALONE_AMOUNT_RE.match(raw_lines[i + 1]):
+            merged_lines.append(f'{cur} {raw_lines[i + 1]}')
+            i += 2
         else:
             merged_lines.append(cur)
             i += 1
@@ -414,18 +545,18 @@ def parse_statement_transactions(
     credit_cards=None,
     default_card_id=None,
 ):
-    """Extract candidate expense entries, picking the mode that captures more transactions."""
-    layout_txs = (
-        _parse_single_text(layout_text, categories, default_category_id, credit_cards, default_card_id)
-        if layout_text
-        else []
-    )
+    """Extract candidate expense entries, preferring default text unless layout finds strictly more rows."""
     default_txs = (
         _parse_single_text(default_text, categories, default_category_id, credit_cards, default_card_id)
         if default_text
         else []
     )
-    return layout_txs if len(layout_txs) >= len(default_txs) else default_txs
+    layout_txs = (
+        _parse_single_text(layout_text, categories, default_category_id, credit_cards, default_card_id)
+        if layout_text
+        else []
+    )
+    return layout_txs if len(layout_txs) > len(default_txs) else default_txs
 
 
 def summarize_unmatched_sample(text, limit=8):
