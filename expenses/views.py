@@ -318,7 +318,18 @@ def api_import_pdf_statement(request):
         other_cat = next((c for c in categories if c['name'].lower() == 'other'), None)
         fallback_cat_id = other_cat['id'] if other_cat else (categories[0]['id'] if categories else None)
 
-    transactions = parse_statement_transactions(default_text, layout_text, categories, fallback_cat_id)
+    credit_cards = [
+        {'id': c.id, 'name': c.name, 'last_four': c.last_four}
+        for c in CreditCard.objects.all()
+    ]
+    transactions = parse_statement_transactions(
+        default_text,
+        layout_text,
+        categories,
+        fallback_cat_id,
+        credit_cards=credit_cards,
+        default_card_id=card.id if card else None,
+    )
     if not transactions:
         sample = summarize_unmatched_sample(layout_text or default_text)
         hint = f' Sample lines: {" | ".join(sample)}' if sample else ''
@@ -355,7 +366,7 @@ def api_import_pdf_confirm(request):
             'title': item.get('title'),
             'amount': item.get('amount'),
             'category_id': item.get('category_id'),
-            'credit_card_id': card_id or item.get('credit_card_id'),
+            'credit_card_id': item.get('credit_card_id') or card_id,
             'date': item.get('date'),
             'payment_method': Expense.PAYMENT_CARD,
             'notes': item.get('notes', 'Imported from PDF statement'),

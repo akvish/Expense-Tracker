@@ -35,6 +35,9 @@ SUMMARY_SKIP_KEYWORDS = (
     'payment due date',
     'points summary',
     'reward points summary',
+    'total purchases',
+    'total debits',
+    'total credits',
 )
 
 CREDIT_KEYWORDS = (
@@ -91,7 +94,7 @@ CATEGORY_KEYWORDS = {
 }
 
 DATE_PATTERNS = [
-    # YYYY-MM-DD (optional rest)
+    # YYYY-MM-DD
     re.compile(r'^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\b|(?=\|))(.*)$'),
     # DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY (or MM/DD/YYYY)
     re.compile(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})(?:\b|(?=\|))(.*)$'),
@@ -105,8 +108,17 @@ DATE_PATTERNS = [
     re.compile(r'^([A-Za-z]{3,4})\s+(\d{1,2})\b\s*(.*)$'),
 ]
 
+# Leading prefixes that ICICI / combined statements place before the date
+LEADING_PREFIX_PATTERNS = [
+    re.compile(r'^[\|\s•·]+'),
+    # Masked card number prefix: 4375XXXXXXXX1234 or 4375 XXXX XXXX 1234 or XXXX1234 or ****1234
+    re.compile(r'^(?:\d{4}[\s\-]?[Xx*•]{4,10}[\s\-]?|[Xx*•]{4,12}[\s\-]*)\d{4}[\s\|]+'),
+    # Serial or Reference number before date (only stripped when followed by a date)
+    re.compile(r'^\d{1,16}[\.\)]?[\s\|]+'),
+]
+
 # Match decimal monetary amount near the end, allowing optional trailing Cr/Dr,
-# HDFC glyph artifacts ('l', 'C'), or trailing integer reward points column.
+# glyph artifacts ('l', 'C'), or trailing reward points / placeholders ('-', 'NA', integers).
 AMOUNT_EXTRACT_RE = re.compile(
     r'^(?P<desc>.+?)\s+'
     r'(?:(?P<sign>[+-])\s*)?'
@@ -114,13 +126,29 @@ AMOUNT_EXTRACT_RE = re.compile(
     r'(?:[₹$€£¥C]\s*)?'
     r'(?P<amount>\d[\d,]*\.\d{2})'
     r'(?:\s*(?:\((?P<crdr_paren>CR|DR|Cr|Dr)\)|(?P<crdr>CR\.?|DR\.?|Cr\.?|Dr\.?)|[lC]))?'
-    r'(?:\s+[+-]?\d{1,6}(?:\s*(?:pts?|points?))?)?'
-    r'(?:\s*\|\s*[+-]?\d{1,6})?'
+    r'(?:\s+(?:[+-]?\d{1,6}(?:\s*(?:pts?|points?))?|--?|NA|Nil))?'
+    r'(?:\s*\|\s*(?:[+-]?\d{1,6}|--?|NA))?'
     r'\s*$'
 )
 
 TIMESTAMP_PREFIX_RE = re.compile(
     r'^[\|\s]*(?:\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?|null)[\|\s]*',
+    re.IGNORECASE,
+)
+
+# Secondary posting date at start of rest (e.g. "20/11/2026 21/11/2026 MERCHANT 450.00")
+SECONDARY_DATE_RE = re.compile(
+    r'^(?:\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}|\d{1,2}[\s\-][A-Za-z]{3,4}(?:[\s\-,]*\d{2,4})?)[\s\|]+'
+)
+
+# ICICI / bank card last-4 patterns in headers or row prefixes
+CARD_LAST4_RE = re.compile(
+    r'(?:'
+    r'(?:\d{4}[\s\-]?[Xx*•]{4,10}[\s\-]?)'
+    r'|(?:[Xx*•]{4,12}[\s\-]*)'
+    r'|(?:card\s*(?:no\.?|number|#)?\s*[:\-]?\s*(?:[Xx*\d\s\-]{0,20})?)'
+    r'|(?:ending\s*(?:in|with)?\s*[:\-]?\s*)'
+    r')(\d{4})\b',
     re.IGNORECASE,
 )
 
@@ -184,10 +212,9 @@ def _normalize_year(y_int):
     return y_int
 
 
-def _parse_date_and_rest(line, default_year):
-    cleaned = re.sub(r'^[\|\s•·]+', '', line)
+def _match_date_at_start(text, default_year):
     for idx, pattern in enumerate(DATE_PATTERNS):
-        m = pattern.match(cleaned)
+        m = pattern.match(text)
         if not m:
             continue
         try:
@@ -196,6 +223,8 @@ def _parse_date_and_rest(line, default_year):
                 return datetime.date(y, mo, d), m.group(4).strip()
             if idx == 1:
                 a, b, y = int(m.group(1)), int(m.group(2)), _normalize_year(int(m.group(3)))
+                if not (1 <= a <= 31 and 1 <= b <= 31):
+                    continue
                 if a <= 12 and b > 12:
                     mo, d = a, b
                 else:
@@ -228,6 +257,42 @@ def _parse_date_and_rest(line, default_year):
     return None, None
 
 
+def _parse_date_and_rest(line, default_year):
+    cleaned = re.sub(r'^[\|\s•·]+', '', line)
+    tx_date, rest = _match_date_at_start(cleaned, default_year)
+    if tx_date:
+        return tx_date, rest
+
+    # Try stripping optional leading card-number / serial / reference prefix (ICICI combined rows)
+    candidate = cleaned
+    for prefix_re in LEADING_PREFIX_PATTERNS[1:]:
+        stripped = prefix_re.sub('', candidate, count=1)
+        if stripped != candidate:
+            tx_date, rest = _match_date_at_start(stripped, default_year)
+            if tx_date:
+                return tx_date, rest
+            candidate = stripped
+    return None, None
+
+
+def _detect_card_id(line, credit_cards):
+    if not credit_cards:
+        return None
+    by_last4 = {str(c['last_four']).strip(): c['id'] for c in credit_cards if c.get('last_four')}
+
+    for m in CARD_LAST4_RE.finditer(line):
+        last4 = m.group(1)
+        if last4 in by_last4:
+            return by_last4[last4]
+
+    lower = line.lower()
+    for c in credit_cards:
+        cname = str(c.get('name', '')).strip().lower()
+        if cname and len(cname) >= 4 and cname in lower:
+            return c['id']
+    return None
+
+
 def _guess_category_id(title, categories, default_category_id):
     lower = title.lower()
     cat_by_name = {c['name']: c['id'] for c in categories}
@@ -239,8 +304,11 @@ def _guess_category_id(title, categories, default_category_id):
 
 def _clean_description(raw_desc):
     desc = TIMESTAMP_PREFIX_RE.sub('', raw_desc)
+    desc = SECONDARY_DATE_RE.sub('', desc)
     desc = desc.replace('|', ' ')
     desc = re.sub(r'\s+', ' ', desc).strip(' -–—|')
+    # Strip leading ICICI SerNo / RefNo (8-16 digits) at start of description
+    desc = re.sub(r'^\d{7,16}\s+', '', desc).strip()
     # Strip trailing rupee-glyph / currency / sign artifacts before amount
     desc = re.sub(r'\s+(?:INR|USD|EUR|GBP|RS\.?|C|\+|\-)$', '', desc, flags=re.IGNORECASE).strip()
     # Strip trailing integer reward points if they sat before the amount
@@ -248,7 +316,7 @@ def _clean_description(raw_desc):
     return desc
 
 
-def _parse_single_text(text, categories, default_category_id):
+def _parse_single_text(text, categories, default_category_id, credit_cards=None, default_card_id=None):
     today = timezone.localdate()
     raw_lines = [re.sub(r'\s+', ' ', raw).strip() for raw in text.splitlines()]
     raw_lines = [ln for ln in raw_lines if ln]
@@ -278,7 +346,12 @@ def _parse_single_text(text, categories, default_category_id):
             i += 1
 
     transactions = []
+    active_card_id = default_card_id
     for line in merged_lines:
+        detected_card = _detect_card_id(line, credit_cards)
+        if detected_card is not None:
+            active_card_id = detected_card
+
         lower = line.lower()
         if any(skip in lower for skip in SUMMARY_SKIP_KEYWORDS) or re.search(r'\bpage\s+\d+\b', lower):
             continue
@@ -311,12 +384,14 @@ def _parse_single_text(text, categories, default_category_id):
             or any(kw in desc.lower() for kw in CREDIT_KEYWORDS)
         )
 
+        row_card_id = detected_card if detected_card is not None else active_card_id
         cat_id = _guess_category_id(desc, categories, default_category_id)
         transactions.append({
             'date': tx_date.isoformat(),
             'title': desc[:150],
             'amount': float(amount),
             'category_id': cat_id,
+            'credit_card_id': row_card_id,
             'is_credit': is_credit,
             'selected': not is_credit,
         })
@@ -324,19 +399,31 @@ def _parse_single_text(text, categories, default_category_id):
     return transactions
 
 
-def parse_statement_transactions(default_text, layout_text, categories, default_category_id):
-    """Extract candidate expense entries, trying layout text first then default text."""
-    if layout_text:
-        txs = _parse_single_text(layout_text, categories, default_category_id)
-        if txs:
-            return txs
-    if default_text:
-        return _parse_single_text(default_text, categories, default_category_id)
-    return []
+def parse_statement_transactions(
+    default_text,
+    layout_text,
+    categories,
+    default_category_id,
+    credit_cards=None,
+    default_card_id=None,
+):
+    """Extract candidate expense entries, picking the mode that captures more transactions."""
+    layout_txs = (
+        _parse_single_text(layout_text, categories, default_category_id, credit_cards, default_card_id)
+        if layout_text
+        else []
+    )
+    default_txs = (
+        _parse_single_text(default_text, categories, default_category_id, credit_cards, default_card_id)
+        if default_text
+        else []
+    )
+    return layout_txs if len(layout_txs) >= len(default_txs) else default_txs
 
 
-def summarize_unmatched_sample(text, limit=5):
+def summarize_unmatched_sample(text, limit=8):
     """Return a masked snippet of extracted lines to aid diagnosing unrecognized formats."""
     lines = [re.sub(r'\s+', ' ', ln).strip() for ln in (text or '').splitlines() if ln.strip()]
-    masked = [re.sub(r'\d{6,}', '******', ln)[:90] for ln in lines[:limit]]
+    prioritized = [ln for ln in lines if re.search(r'\d', ln)] or lines
+    masked = [re.sub(r'\d{6,}', '******', ln)[:90] for ln in prioritized[:limit]]
     return masked

@@ -433,3 +433,59 @@ class ExpenseTrackerTests(TestCase):
 
         self.assertTrue(txs[3]['is_credit'])
         self.assertFalse(txs[3]['selected'])
+
+    def test_icici_combined_multi_card_statement_parsing(self):
+        c1 = CreditCard.objects.create(
+            name='ICICI Coral',
+            last_four='1234',
+            billing_cycle_start_day=15,
+            payment_due_day=5,
+        )
+        c2 = CreditCard.objects.create(
+            name='ICICI Amazon Pay',
+            last_four='5678',
+            billing_cycle_start_day=15,
+            payment_due_day=5,
+        )
+
+        pdf_bytes = self._build_encrypted_statement_pdf([
+            'Card Number : 4375 XXXX XXXX 1234',
+            '20/11/2026 98765432101 SWIGGY BANGALORE IN 12 450.00',
+            '98765432102 21/11/2026 UBER INDIA 250.00 -',
+            'Card ending 5678',
+            '4375XXXXXXXX5678 22/11/2026 AMAZON.IN MUMBAI 1,999.00 NA',
+            '23/11/2026 98765432104 BBPS PAYMENT RECEIVED 2,699.00 CR',
+        ], password='')
+
+        parsed = self.client.post(
+            reverse('expenses:api_import_pdf_statement'),
+            {'pdf_file': SimpleUploadedFile('icici_combined.pdf', pdf_bytes, content_type='application/pdf')},
+        )
+        self.assertEqual(parsed.status_code, 200)
+        txs = parsed.json()['transactions']
+        self.assertEqual(len(txs), 4)
+        self.assertEqual(txs[0]['credit_card_id'], c1.id)
+        self.assertEqual(txs[0]['title'], 'SWIGGY BANGALORE IN')
+        self.assertAlmostEqual(txs[0]['amount'], 450.0)
+
+        self.assertEqual(txs[1]['credit_card_id'], c1.id)
+        self.assertEqual(txs[1]['title'], 'UBER INDIA')
+        self.assertAlmostEqual(txs[1]['amount'], 250.0)
+
+        self.assertEqual(txs[2]['credit_card_id'], c2.id)
+        self.assertEqual(txs[2]['title'], 'AMAZON.IN MUMBAI')
+        self.assertAlmostEqual(txs[2]['amount'], 1999.0)
+
+        self.assertEqual(txs[3]['credit_card_id'], c2.id)
+        self.assertTrue(txs[3]['is_credit'])
+        self.assertFalse(txs[3]['selected'])
+
+        confirm = self.client.post(
+            reverse('expenses:api_import_pdf_confirm'),
+            data=json.dumps({'items': [t for t in txs if t['selected']]}),
+            content_type='application/json',
+        )
+        self.assertEqual(confirm.status_code, 201)
+        self.assertEqual(confirm.json()['imported_count'], 3)
+        self.assertEqual(Expense.objects.filter(credit_card=c1).count(), 2)
+        self.assertEqual(Expense.objects.filter(credit_card=c2).count(), 1)

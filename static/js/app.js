@@ -942,6 +942,14 @@
       `<option value="${c.id}" ${c.id === selectedId ? 'selected' : ''}>${escapeHtml(c.name)}</option>`
     ).join('');
 
+    const cardOptions = (selectedId) => [
+      '<option value="">No Card</option>',
+      ...state.credit_cards.map(card => {
+        const suffix = card.last_four ? ` (••${card.last_four})` : '';
+        return `<option value="${card.id}" ${card.id === selectedId ? 'selected' : ''}>${escapeHtml(card.name)}${escapeHtml(suffix)}</option>`;
+      }),
+    ].join('');
+
     tbody.innerHTML = state.parsedPdfTransactions.map((tx, idx) => `
       <tr>
         <td><input type="checkbox" class="pdf-row-cb" data-idx="${idx}" ${tx.selected ? 'checked' : ''}></td>
@@ -950,6 +958,7 @@
           <input type="text" class="input pdf-row-title" data-idx="${idx}" value="${escapeHtml(tx.title)}" style="width:100%;">
           ${tx.is_credit ? '<span class="pill pill-neutral" style="margin-top:2px;">Credit / Payment</span>' : ''}
         </td>
+        <td><select class="select pdf-row-card" data-idx="${idx}">${cardOptions(tx.credit_card_id)}</select></td>
         <td><select class="select pdf-row-cat" data-idx="${idx}">${catOptions(tx.category_id)}</select></td>
         <td style="text-align:right;"><input type="number" step="0.01" min="0.01" class="input pdf-row-amt" data-idx="${idx}" value="${tx.amount}" style="width:95px; text-align:right;"></td>
       </tr>
@@ -969,6 +978,11 @@
     tbody.querySelectorAll('.pdf-row-title').forEach(inp => {
       inp.addEventListener('input', () => {
         state.parsedPdfTransactions[Number(inp.dataset.idx)].title = inp.value;
+      });
+    });
+    tbody.querySelectorAll('.pdf-row-card').forEach(sel => {
+      sel.addEventListener('change', () => {
+        state.parsedPdfTransactions[Number(sel.dataset.idx)].credit_card_id = sel.value ? Number(sel.value) : null;
       });
     });
     tbody.querySelectorAll('.pdf-row-cat').forEach(sel => {
